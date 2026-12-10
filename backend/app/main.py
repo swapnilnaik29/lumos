@@ -1,0 +1,99 @@
+"""LUMOS FastAPI application entrypoint."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+import logging
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.api.routes import (
+    analytics,
+    camera,
+    devices,
+    display,
+    health,
+    productivity,
+    profile,
+    sessions,
+)
+from app.api.websocket import routes as ws_routes
+from app.core.config import get_settings
+from app.core.device_benchmark import run_inference_benchmark
+from app.core.logging import setup_logging
+from app.database.repositories.repositories import (
+    get_or_create_default_device,
+    get_or_create_profile,
+    recover_interrupted_sessions,
+)
+from app.database.session import SessionLocal, init_db
+from app.services.vision.pipeline import vision_pipeline
+
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings = get_settings()
+    setup_logging(settings.log_level)
+    init_db()
+
+    with SessionLocal() as db:
+        get_or_create_profile(db)
+        get_or_create_default_device(db)
+        recovered = recover_interrupted_sessions(db)
+        if recovered:
+            logger.warning(
+                "Restart recovery policy applied: marked %d active session(s) as interrupted_by_restart",
+                recovered,
+            )
+
+    if settings.enable_gpu_benchmark:
+        app.state.benchmark_result = run_inference_benchmark(settings.inference_device)
+    else:
+        app.state.benchmark_result = None
+
+    selected_device = (
+        app.state.benchmark_result.selected_device
+        if app.state.benchmark_result is not None
+        else "cpu"
+    )
+    loop = asyncio.get_running_loop()
+    vision_pipeline.start(loop, inference_device=selected_device)
+    try:
+        yield
+    finally:
+        vision_pipeline.stop()
+
+
+def create_app() -> FastAPI:
+    app = FastAPI(
+        title="LUMOS — AI-Powered Smart Desk Assistant",
+        version="1.0.0",
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    app.include_router(health.router)
+    app.include_router(camera.router)
+    app.include_router(devices.router)
+    app.include_router(profile.router)
+    app.include_router(sessions.router)
+    app.include_router(analytics.router)
+    app.include_router(productivity.router)
+    app.include_router(display.router)
+    app.include_router(ws_routes.router)
+
+    return app
+
+
+app = create_app()

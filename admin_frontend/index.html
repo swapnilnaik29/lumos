@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LUMOS Admin Dashboard</title>
+  <link rel="stylesheet" href="css/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>LUMOS Admin Dashboard</h1>
+      <p class="subtitle">Device registration, administrative controls, and observed heartbeat connectivity</p>
+    </div>
+    <div class="backend-config">
+      <label for="backendUrl">Backend URL</label>
+      <input id="backendUrl" type="text" value="http://127.0.0.1:8000" />
+      <button id="saveUrlBtn" class="btn btn-secondary">Connect</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="status-strip">
+      <div class="metric-card">
+        <span class="label">Admin Stream</span>
+        <strong id="wsStatus" class="badge badge-warn">Connecting...</strong>
+      </div>
+      <div class="metric-card">
+        <span class="label">Camera Source</span>
+        <strong id="cameraStatus" class="badge badge-muted">Unknown</strong>
+      </div>
+      <div class="metric-card">
+        <span class="label">Inference Device</span>
+        <strong id="inferenceDevice">--</strong>
+      </div>
+      <div class="metric-card">
+        <span class="label">Actions</span>
+        <button id="refreshBtn" class="btn btn-secondary">Refresh Now</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <h2>Registered Devices</h2>
+        <span class="hint">Connectivity is strictly derived from heartbeat freshness, separate from administrative enablement.</span>
+      </div>
+      <div id="devicesList" class="devices-grid">
+        <p class="muted">Loading devices...</p>
+      </div>
+    </section>
+  </main>
+
+  <script src="js/app.js"></script>
+</body>
+</html>
