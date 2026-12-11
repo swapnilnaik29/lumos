@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 class AppConfig {
@@ -10,9 +11,44 @@ class AppConfig {
     if (_envBackendUrl.isNotEmpty) {
       return _envBackendUrl;
     }
-    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
-      return 'http://10.0.2.2:8000';
+    return 'http://10.183.224.94:8000';
+  }
+
+  /// Detect the active Wi-Fi IPv4 address of the device running the app.
+  static Future<String?> detectDeviceWifiIp() async {
+    if (kIsWeb) return null;
+    try {
+      final interfaces = await NetworkInterface.list(
+        includeLoopback: false,
+        type: InternetAddressType.IPv4,
+      );
+      String? fallback;
+      for (final iface in interfaces) {
+        final name = iface.name.toLowerCase();
+        final isWifi = name.contains('wlan') ||
+            name.contains('wi-fi') ||
+            name.contains('wifi') ||
+            name == 'en0';
+        for (final addr in iface.addresses) {
+          final ip = addr.address;
+          if (ip.startsWith('127.') || ip.startsWith('169.254.')) continue;
+          if (isWifi) return ip;
+          fallback ??= ip;
+        }
+      }
+      return fallback;
+    } catch (_) {
+      return null;
     }
-    return 'http://127.0.0.1:8000';
+  }
+
+  /// Return `http://<device_wifi_ip>:8000` if Wi-Fi is active, else [defaultBackendUrl].
+  static Future<String> detectDeviceWifiBackendUrl() async {
+    if (_envBackendUrl.isNotEmpty) return _envBackendUrl;
+    final ip = await detectDeviceWifiIp();
+    if (ip != null && ip.isNotEmpty) {
+      return 'http://$ip:8000';
+    }
+    return defaultBackendUrl;
   }
 }
