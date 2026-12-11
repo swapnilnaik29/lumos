@@ -27,6 +27,7 @@ def _build_profile_out(db: Session, profile) -> UserProfileOut:
         id=profile.id,
         name=profile.name,
         normal_posture_enabled=profile.normal_posture_enabled,
+        ui_theme=getattr(profile, "ui_theme", "pastel") or "pastel",
         effective_posture_enabled=eff,
         mode_override_note=note,
         updated_at=profile.updated_at,
@@ -45,13 +46,23 @@ async def update_profile(
     db: Session = Depends(get_db),
 ) -> UserProfileOut:
     profile = get_or_create_profile(db)
+    theme_changed = False
     if body.name is not None:
         profile.name = body.name.strip()
     if body.normal_posture_enabled is not None:
         profile.normal_posture_enabled = body.normal_posture_enabled
+    if body.ui_theme is not None and body.ui_theme != getattr(profile, "ui_theme", "pastel"):
+        profile.ui_theme = body.ui_theme
+        theme_changed = True
     db.commit()
     db.refresh(profile)
 
+    if theme_changed:
+        await ws_manager.broadcast(
+            "theme_updated",
+            {"ui_theme": profile.ui_theme},
+            channels=["display", "app"],
+        )
     snap = build_display_state_snapshot(db)
     await ws_manager.broadcast("state_snapshot", snap, channels=["display", "app"])
     return _build_profile_out(db, profile)

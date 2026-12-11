@@ -40,7 +40,7 @@ async def _sync_state(db: Session) -> None:
 # --- Tasks ---
 @router.get("/tasks", response_model=list[TaskOut])
 def get_tasks(db: Session = Depends(get_db)) -> list[TaskOut]:
-    return [TaskOut.model_validate(t) for t in list_tasks(db)]
+    return [TaskOut.model_validate(t) for t in list_tasks(db) if not t.completed]
 
 
 @router.post("/tasks", response_model=TaskOut, status_code=201)
@@ -58,12 +58,23 @@ async def update_task(task_id: int, body: TaskUpdate, db: Session = Depends(get_
     task = db.get(Task, task_id)
     if task is None:
         raise HTTPException(status_code=404, detail="Task not found")
+    was_completed = bool(task.completed)
     for k, v in body.model_dump(exclude_unset=True).items():
         setattr(task, k, v)
+    if not was_completed and bool(task.completed):
+        out = TaskOut.model_validate(task)
+        db.delete(task)
+        db.commit()
+        await _sync_state(db)
+        from app.mcp.tool_registry import trigger_todo_complete_animation_and_delete
+
+        await trigger_todo_complete_animation_and_delete(out.id, out.title)
+        return out
     db.commit()
     db.refresh(task)
+    out = TaskOut.model_validate(task)
     await _sync_state(db)
-    return TaskOut.model_validate(task)
+    return out
 
 
 @router.delete("/tasks/{task_id}")

@@ -23,9 +23,13 @@ class LumosApiService extends ChangeNotifier {
   Map<String, dynamic>? _snapshot;
   Map<String, dynamic>? get snapshot => _snapshot;
 
+  String _localTheme = 'pastel';
+  String get uiTheme => (_snapshot?['ui_theme'] as String?) ?? _localTheme;
+
   WebSocketChannel? _channel;
   StreamSubscription? _wsSub;
   Timer? _reconnectTimer;
+  Timer? _weatherTimer;
   bool _disposed = false;
 
   Future<void> init() async {
@@ -43,6 +47,53 @@ class LumosApiService extends ChangeNotifier {
       }
     }
     await _connectWebSocket();
+    syncWeatherFromPhone();
+    _scheduleNextWeatherSync();
+  }
+
+  void _scheduleNextWeatherSync() {
+    _weatherTimer?.cancel();
+    if (_disposed) return;
+    final now = DateTime.now();
+    final nextSlotMin = ((now.minute ~/ 5) + 1) * 5;
+    final target = DateTime(now.year, now.month, now.day, now.hour)
+        .add(Duration(minutes: nextSlotMin));
+    final delay = target.difference(now);
+    _weatherTimer = Timer(delay, () async {
+      await syncWeatherFromPhone();
+      _scheduleNextWeatherSync();
+    });
+  }
+
+  Future<void> syncWeatherFromPhone() async {
+    if (_disposed) return;
+    try {
+      final resp = await http
+          .get(
+            Uri.parse(
+              'https://api.open-meteo.com/v1/forecast?latitude=18.52&longitude=73.85&current=temperature_2m,weather_code',
+            ),
+          )
+          .timeout(const Duration(seconds: 5));
+      double temp = 24.0;
+      String cond = 'Clear';
+      if (resp.statusCode == 200) {
+        final data = jsonDecode(resp.body) as Map<String, dynamic>;
+        final cur = data['current'] as Map<String, dynamic>?;
+        if (cur != null) {
+          temp = (cur['temperature_2m'] as num?)?.toDouble() ?? 24.0;
+          final code = cur['weather_code'] as int? ?? 0;
+          cond = code == 0 ? 'Clear' : (code < 4 ? 'Partly Cloudy' : 'Cloudy');
+        }
+      }
+      await uploadWeather(
+        locationName: 'Desk Location',
+        temperatureC: temp,
+        condition: cond,
+      );
+    } catch (_) {
+      // Silently ignore when offline; next 5-min boundary will retry
+    }
   }
 
   String _normalizeUrl(String url) {
@@ -96,7 +147,16 @@ class LumosApiService extends ChangeNotifier {
           final msg = jsonDecode(raw as String) as Map<String, dynamic>;
           if (msg['event_type'] == 'state_snapshot') {
             _snapshot = msg['payload'] as Map<String, dynamic>;
+            if (_snapshot?['ui_theme'] is String) {
+              _localTheme = _snapshot!['ui_theme'] as String;
+            }
             notifyListeners();
+          } else if (msg['event_type'] == 'theme_updated') {
+            final t = (msg['payload'] as Map<String, dynamic>?)?['ui_theme'] as String?;
+            if (t != null) {
+              _localTheme = t;
+              notifyListeners();
+            }
           } else if (msg['event_type'] == 'pairing_completed' ||
               msg['event_type'] == 'pairing_reset') {
             fetchSnapshot();
@@ -137,6 +197,7 @@ class LumosApiService extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _reconnectTimer?.cancel();
+    _weatherTimer?.cancel();
     _disconnectWs();
     super.dispose();
   }
@@ -198,11 +259,17 @@ class LumosApiService extends ChangeNotifier {
   Future<UserProfile> updateProfile({
     String? name,
     bool? normalPostureEnabled,
+    String? uiTheme,
   }) async {
     final body = <String, dynamic>{};
     if (name != null) body['name'] = name;
     if (normalPostureEnabled != null) {
       body['normal_posture_enabled'] = normalPostureEnabled;
+    }
+    if (uiTheme != null) {
+      body['ui_theme'] = uiTheme;
+      _localTheme = uiTheme;
+      notifyListeners();
     }
     final resp = await http.put(
       _uri('/api/profile'),
@@ -248,6 +315,25 @@ class LumosApiService extends ChangeNotifier {
     if (resp.statusCode != 200) {
       throw Exception('Failed to stop session');
     }
+    await fetchSnapshot();
+  }
+
+  Future<void> deleteSession(int id) async {
+    final resp = await http.delete(_uri('/api/sessions/$id'));
+    if (resp.statusCode != 200) {
+      throw Exception('Failed to delete session');
+    }
+    await fetchSnapshot();
+  }
+
+  Future<void> clearSessionHistory() async {
+    final resp = await http.delete(_uri('/api/sessions'));
+    if (resp.statusCode != 200) {
+      throw Exception('Failed to clear session history');
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_prefKeyAnalyticsHistory);
+    await prefs.remove(_prefKeyAnalyticsSummary);
     await fetchSnapshot();
   }
 
@@ -311,11 +397,19 @@ class LumosApiService extends ChangeNotifier {
   }
 
   // Tasks
-  Future<void> createTask(String title, {String priority = 'medium'}) async {
+  Future<void> createTask(
+    String title, {
+    String priority = 'medium',
+    DateTime? dueAt,
+  }) async {
     final resp = await http.post(
       _uri('/api/tasks'),
       headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({'title': title, 'priority': priority}),
+      body: jsonEncode({
+        'title': title,
+        'priority': priority,
+        if (dueAt != null) 'due_at': dueAt.toUtc().toIso8601String(),
+      }),
     );
     if (resp.statusCode != 201) throw Exception('Failed to create task');
     await fetchSnapshot();
@@ -331,16 +425,40 @@ class LumosApiService extends ChangeNotifier {
     await fetchSnapshot();
   }
 
-  Future<void> updateTask(int id, {String? title, String? priority}) async {
+  Future<void> updateTask(
+    int id, {
+    String? title,
+    String? priority,
+    DateTime? dueAt,
+    bool clearDueAt = false,
+  }) async {
     final body = <String, dynamic>{};
     if (title != null) body['title'] = title;
     if (priority != null) body['priority'] = priority;
+    if (clearDueAt) {
+      body['due_at'] = null;
+    } else if (dueAt != null) {
+      body['due_at'] = dueAt.toUtc().toIso8601String();
+    }
     final resp = await http.put(
       _uri('/api/tasks/$id'),
       headers: {'Content-Type': 'application/json'},
       body: jsonEncode(body),
     );
     if (resp.statusCode != 200) throw Exception('Failed to update task');
+    await fetchSnapshot();
+  }
+
+  // Desk Stopwatch & Timer (Clock tab)
+  Future<void> deskTimerAction(String path, {Map<String, dynamic>? body}) async {
+    final resp = await http.post(
+      _uri('/api/v1/desk-timer/$path'),
+      headers: {'Content-Type': 'application/json'},
+      body: body != null ? jsonEncode(body) : null,
+    );
+    if (resp.statusCode != 200) {
+      throw Exception('Desk timer action failed');
+    }
     await fetchSnapshot();
   }
 

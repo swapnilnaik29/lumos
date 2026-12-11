@@ -1,4 +1,4 @@
-"""Hardware-independent camera frame ingestion endpoints.
+"""Hardware-independent camera frame ingestion and live stream endpoints.
 
 Both the temporary laptop webcam publisher and future ESP32-CAM firmware
 post JPEG frames to POST /api/v1/camera/frame using this same contract.
@@ -6,8 +6,10 @@ post JPEG frames to POST /api/v1/camera/frame using this same contract.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import Response, StreamingResponse
 
 from app.schemas.schemas import CameraFrameAck
 from app.services.camera.ingestion import camera_ingestion
@@ -47,6 +49,43 @@ async def ingest_camera_frame(
         sequence=sequence,
         received_at=datetime.now(timezone.utc),
         dropped_previous=dropped_prev,
+    )
+
+
+@router.get("/latest.jpg")
+def get_latest_frame_jpeg() -> Response:
+    jpeg = camera_ingestion.get_latest_jpeg()
+    if not jpeg:
+        raise HTTPException(status_code=404, detail="No camera frame available yet")
+    return Response(content=jpeg, media_type="image/jpeg")
+
+
+@router.get("/stream")
+async def stream_mjpeg():
+    """Live MJPEG stream of incoming camera frames for the Admin portal."""
+    async def _gen():
+        last_bytes: bytes | None = None
+        while True:
+            jpeg = camera_ingestion.get_latest_jpeg()
+            if jpeg is not None and jpeg is not last_bytes:
+                last_bytes = jpeg
+                yield (
+                    b"--frame\r\n"
+                    b"Content-Type: image/jpeg\r\n"
+                    + f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii")
+                    + jpeg
+                    + b"\r\n"
+                )
+            await asyncio.sleep(0.05)
+
+    return StreamingResponse(
+        _gen(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 

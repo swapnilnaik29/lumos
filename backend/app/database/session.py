@@ -44,3 +44,10 @@ def init_db() -> None:
     """Create all database tables if they do not exist."""
     import app.models.models  # noqa: F401
     Base.metadata.create_all(bind=engine)
+    if settings.database_url.startswith("sqlite"):
+        with engine.begin() as conn:
+            cols = [row[1] for row in conn.exec_driver_sql("PRAGMA table_info(user_profiles);").fetchall()]
+            if cols and "ui_theme" not in cols:
+                conn.exec_driver_sql(
+                    "ALTER TABLE user_profiles ADD COLUMN ui_theme VARCHAR(32) NOT NULL DEFAULT 'pastel';"
+                )

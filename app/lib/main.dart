@@ -6,41 +6,31 @@ import 'screens/dashboard_screen.dart';
 import 'screens/pairing_screen.dart';
 import 'screens/reminders_screen.dart';
 import 'screens/settings_screen.dart';
+import 'screens/study_override_screen.dart';
+import 'screens/study_screen.dart';
 import 'screens/tasks_screen.dart';
 import 'services/lumos_api_service.dart';
+import 'services/voice/alarm_player_service.dart';
+import 'services/voice/voice_session_manager.dart';
 import 'theme/lumos_theme.dart';
+import 'widgets/bumblebee_indicator.dart';
+import 'widgets/theme_backdrop.dart';
 
 void main() {
   runApp(const LumosApp());
 }
 
-class LumosApp extends StatelessWidget {
-  const LumosApp({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'LUMOS',
-      debugShowCheckedModeBanner: false,
-      theme: LumosTheme.build(),
-      home: const LumosShell(),
-    );
-  }
-}
-
-class LumosShell extends StatefulWidget {
+class LumosApp extends StatefulWidget {
   final bool autoConnect;
 
-  const LumosShell({super.key, this.autoConnect = true});
+  const LumosApp({super.key, this.autoConnect = true});
 
   @override
-  State<LumosShell> createState() => _LumosShellState();
+  State<LumosApp> createState() => _LumosAppState();
 }
 
-class _LumosShellState extends State<LumosShell> {
+class _LumosAppState extends State<LumosApp> {
   final LumosApiService _api = LumosApiService();
-  final PageController _pageController = PageController();
-  int _tabIndex = 0;
 
   @override
   void initState() {
@@ -52,8 +42,76 @@ class _LumosShellState extends State<LumosShell> {
 
   @override
   void dispose() {
-    _pageController.dispose();
     _api.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _api,
+      builder: (context, _) {
+        final themeKey = _api.uiTheme;
+        LumosTheme.setActive(themeKey);
+        return MaterialApp(
+          title: 'LUMOS',
+          debugShowCheckedModeBanner: false,
+          theme: LumosTheme.build(themeKey),
+          home: LumosShell(api: _api),
+        );
+      },
+    );
+  }
+}
+
+class LumosShell extends StatefulWidget {
+  final LumosApiService? api;
+  final bool autoConnect;
+
+  const LumosShell({super.key, this.api, this.autoConnect = true});
+
+  @override
+  State<LumosShell> createState() => _LumosShellState();
+}
+
+class _LumosShellState extends State<LumosShell> {
+  late final LumosApiService _api;
+  late final VoiceSessionManager _voice;
+  late final AlarmPlayerService _alarmPlayer;
+  late final bool _ownsApi;
+  final PageController _pageController = PageController();
+  int _tabIndex = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.api != null) {
+      _api = widget.api!;
+      _ownsApi = false;
+    } else {
+      _api = LumosApiService();
+      _ownsApi = true;
+      if (widget.autoConnect) {
+        _api.init();
+      }
+    }
+    _voice = VoiceSessionManager(api: _api);
+    _alarmPlayer = AlarmPlayerService(api: _api);
+    if (widget.autoConnect) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _voice.initWakeWordOnStartup();
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _alarmPlayer.dispose();
+    _voice.dispose();
+    _pageController.dispose();
+    if (_ownsApi) {
+      _api.dispose();
+    }
     super.dispose();
   }
 
@@ -71,96 +129,244 @@ class _LumosShellState extends State<LumosShell> {
     return AnimatedBuilder(
       animation: _api,
       builder: (context, _) {
+        final themeKey = _api.uiTheme;
+        LumosTheme.setActive(themeKey);
+
         final registered = _api.snapshot?['registered'] as bool?;
         if (registered == false) {
-          return PairingScreen(
-            api: _api,
-            onPaired: () => _api.fetchSnapshot(),
+          return ThemeBackdrop(
+            themeName: themeKey,
+            child: PairingScreen(
+              api: _api,
+              onPaired: () => _api.fetchSnapshot(),
+            ),
           );
         }
 
-        const titles = ['LUMOS', 'Reminders', 'Tasks', 'Alarms'];
-
-        return Scaffold(
-          appBar: AppBar(
-            title: Text(
-              titles[_tabIndex],
-              style: const TextStyle(
-                fontWeight: FontWeight.w800,
-                fontSize: 22,
-                color: LumosTheme.navy,
-              ),
+        final mode = _api.snapshot?['mode'] as String? ?? 'normal';
+        final activeSess = (_api.snapshot?['session'] as Map<String, dynamic>?)?['active_session'];
+        if ((mode == 'study' || mode == 'break') && activeSess != null) {
+          return ThemeBackdrop(
+            themeName: themeKey,
+            child: Stack(
+              children: [
+                StudyOverrideScreen(api: _api),
+                BumblebeeIndicator(voice: _voice),
+              ],
             ),
-            actions: [
-              IconButton(
-                tooltip: 'Analytics',
-                icon: const Icon(Icons.bar_chart_rounded),
-                onPressed: () {
-                  Navigator.of(context).push(
-                    MaterialPageRoute(builder: (_) => AnalyticsScreen(api: _api)),
-                  );
-                },
+          );
+        }
+
+        const titles = ['LUMOS', 'Study', 'Reminders', 'Tasks', 'Alarms', 'Analytics'];
+
+        return ThemeBackdrop(
+          themeName: themeKey,
+          child: Scaffold(
+            backgroundColor: Colors.transparent,
+            appBar: AppBar(
+              backgroundColor: Colors.transparent,
+              title: Text(
+                titles[_tabIndex],
+                style: TextStyle(
+                  fontWeight: FontWeight.w800,
+                  fontSize: 22,
+                  color: LumosTheme.navy,
+                ),
               ),
-              IconButton(
-                tooltip: 'Pair Display',
-                icon: const Icon(Icons.qr_code_2_rounded),
-                onPressed: () {
-                  Navigator.of(context).push(
-                    MaterialPageRoute(
-                      builder: (_) => PairingScreen(
-                        api: _api,
-                        onPaired: () => Navigator.of(context).pop(),
+              actions: [
+                AnimatedBuilder(
+                  animation: _voice,
+                  builder: (context, _) {
+                    return GestureDetector(
+                      onLongPress: () => _voice.setWakeWordEnabled(!_voice.wakeEnabled),
+                      child: IconButton(
+                        tooltip: _voice.wakeEnabled
+                            ? 'Bumblebee Wake ON (tap to talk, hold to disable)'
+                            : 'Talk to Bumblebee (hold for wake word)',
+                        icon: Icon(
+                          _voice.isActive
+                              ? Icons.graphic_eq_rounded
+                              : (_voice.wakeEnabled ? Icons.mic_rounded : Icons.mic_none_rounded),
+                          color: _voice.isActive
+                              ? LumosTheme.coral
+                              : (_voice.wakeEnabled ? LumosTheme.mint : LumosTheme.navy),
+                        ),
+                        onPressed: () {
+                          if (_voice.isActive) {
+                            _voice.cancelSession();
+                          } else {
+                            _voice.activateFromWakeWord();
+                          }
+                        },
                       ),
-                    ),
-                  );
-                },
-              ),
-              IconButton(
-                tooltip: 'Settings',
-                icon: const Icon(Icons.settings_outlined),
-                onPressed: () {
-                  Navigator.of(context).push(
-                    MaterialPageRoute(builder: (_) => SettingsScreen(api: _api)),
-                  );
-                },
-              ),
-            ],
-          ),
-          body: PageView(
-            controller: _pageController,
-            onPageChanged: (idx) => setState(() => _tabIndex = idx),
-            children: [
-              DashboardScreen(api: _api),
-              RemindersScreen(api: _api),
-              TasksScreen(api: _api),
-              AlarmsScreen(api: _api),
-            ],
-          ),
-          bottomNavigationBar: NavigationBar(
-            selectedIndex: _tabIndex,
-            onDestinationSelected: _selectTab,
-            destinations: const [
-              NavigationDestination(
-                icon: Icon(Icons.home_outlined),
-                selectedIcon: Icon(Icons.home_rounded),
-                label: 'Home',
-              ),
-              NavigationDestination(
-                icon: Icon(Icons.notifications_none_rounded),
-                selectedIcon: Icon(Icons.notifications_rounded),
-                label: 'Reminders',
-              ),
-              NavigationDestination(
-                icon: Icon(Icons.check_circle_outline_rounded),
-                selectedIcon: Icon(Icons.check_circle_rounded),
-                label: 'Tasks',
-              ),
-              NavigationDestination(
-                icon: Icon(Icons.alarm_outlined),
-                selectedIcon: Icon(Icons.alarm_rounded),
-                label: 'Alarms',
-              ),
-            ],
+                    );
+                  },
+                ),
+                IconButton(
+                  tooltip: 'Pair Display',
+                  icon: const Icon(Icons.qr_code_2_rounded),
+                  onPressed: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => PairingScreen(
+                          api: _api,
+                          onPaired: () => Navigator.of(context).pop(),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+                IconButton(
+                  tooltip: 'Settings',
+                  icon: const Icon(Icons.settings_outlined),
+                  onPressed: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute(builder: (_) => SettingsScreen(api: _api)),
+                    );
+                  },
+                ),
+              ],
+            ),
+            body: Stack(
+              children: [
+                PageView(
+                  controller: _pageController,
+                  onPageChanged: (idx) => setState(() => _tabIndex = idx),
+                  children: [
+                    DashboardScreen(api: _api),
+                    StudyScreen(api: _api),
+                    RemindersScreen(api: _api),
+                    TasksScreen(api: _api),
+                    AlarmsScreen(api: _api),
+                    AnalyticsScreen(api: _api, embedded: true),
+                  ],
+                ),
+                BumblebeeIndicator(voice: _voice),
+                AnimatedBuilder(
+                  animation: _alarmPlayer,
+                  builder: (context, _) {
+                    if (_alarmPlayer.isRinging) {
+                      return Positioned.fill(
+                        child: Material(
+                          color: LumosTheme.navy.withValues(alpha: 0.96),
+                          child: SafeArea(
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Icon(Icons.alarm_on_rounded, size: 76, color: LumosTheme.coral),
+                                const SizedBox(height: 18),
+                                Text(
+                                  _alarmPlayer.activeAlarmTime ?? '',
+                                  style: const TextStyle(
+                                    fontSize: 54,
+                                    fontWeight: FontWeight.w800,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                                const SizedBox(height: 8),
+                                Text(
+                                  _alarmPlayer.activeAlarmLabel ?? 'Alarm',
+                                  style: TextStyle(
+                                    fontSize: 20,
+                                    fontWeight: FontWeight.w600,
+                                    color: LumosTheme.yellowSoft,
+                                  ),
+                                ),
+                                const SizedBox(height: 44),
+                                FilledButton.icon(
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor: LumosTheme.coral,
+                                    foregroundColor: Colors.white,
+                                    padding: const EdgeInsets.symmetric(horizontal: 36, vertical: 18),
+                                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(32)),
+                                  ),
+                                  onPressed: _alarmPlayer.dismissAlarm,
+                                  icon: const Icon(Icons.stop_circle_outlined, size: 28),
+                                  label: const Text(
+                                    'STOP ALARM',
+                                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    }
+                    if (_alarmPlayer.isTimerBeeping) {
+                      return SafeArea(
+                        child: Align(
+                          alignment: Alignment.bottomCenter,
+                          child: Container(
+                            margin: const EdgeInsets.all(16),
+                            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+                            decoration: BoxDecoration(
+                              color: LumosTheme.navy,
+                              borderRadius: BorderRadius.circular(24),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.hourglass_empty_rounded, color: LumosTheme.yellow),
+                                const SizedBox(width: 10),
+                                const Text(
+                                  'Timer Finished!',
+                                  style: TextStyle(color: Colors.white, fontWeight: FontWeight.w800),
+                                ),
+                                const SizedBox(width: 12),
+                                FilledButton(
+                                  style: FilledButton.styleFrom(backgroundColor: LumosTheme.coral),
+                                  onPressed: _alarmPlayer.stopTimerBeep,
+                                  child: const Text('Stop Beep'),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    }
+                    return const SizedBox.shrink();
+                  },
+                ),
+              ],
+            ),
+            bottomNavigationBar: NavigationBar(
+              selectedIndex: _tabIndex,
+              labelBehavior: NavigationDestinationLabelBehavior.onlyShowSelected,
+              onDestinationSelected: _selectTab,
+              destinations: const [
+                NavigationDestination(
+                  icon: Icon(Icons.home_outlined),
+                  selectedIcon: Icon(Icons.home_rounded),
+                  label: 'Home',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.timer_outlined),
+                  selectedIcon: Icon(Icons.timer_rounded),
+                  label: 'Study',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.notifications_none_rounded),
+                  selectedIcon: Icon(Icons.notifications_rounded),
+                  label: 'Reminders',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.check_circle_outline_rounded),
+                  selectedIcon: Icon(Icons.check_circle_rounded),
+                  label: 'Tasks',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.alarm_outlined),
+                  selectedIcon: Icon(Icons.alarm_rounded),
+                  label: 'Alarms',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.bar_chart_outlined),
+                  selectedIcon: Icon(Icons.bar_chart_rounded),
+                  label: 'Analytics',
+                ),
+              ],
+            ),
           ),
         );
       },

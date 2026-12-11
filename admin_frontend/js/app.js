@@ -6,13 +6,18 @@
   const camStatusEl = document.getElementById("cameraStatus");
   const infDeviceEl = document.getElementById("inferenceDevice");
   const devicesListEl = document.getElementById("devicesList");
+  const liveFeedEl = document.getElementById("liveFeed");
+  const feedOfflineEl = document.getElementById("feedOffline");
 
   const STORAGE_KEY = "lumos_admin_backend_url";
-  let baseUrl = localStorage.getItem(STORAGE_KEY) || "http://127.0.0.1:8000";
+  const defaultHost = window.location.hostname || "127.0.0.1";
+  let baseUrl = localStorage.getItem(STORAGE_KEY) || `http://${defaultHost}:8000`;
   urlInput.value = baseUrl;
 
   let ws = null;
   let devicesMap = new Map();
+  let snapshotTimer = null;
+  let usingSnapshotFallback = false;
 
   function getWsUrl() {
     if (baseUrl.startsWith("https://")) {
@@ -122,6 +127,12 @@
           : "Disconnected";
         camStatusEl.className = `badge ${h.camera_connected ? "badge-ok" : "badge-danger"}`;
         infDeviceEl.textContent = `${h.inference_device.toUpperCase()} (${h.cpu_benchmark_ms} ms)`;
+
+        if (h.camera_connected) {
+          startVideoFeed();
+        } else {
+          stopVideoFeed();
+        }
       }
       if (dResp.ok) {
         const devices = await dResp.json();
@@ -134,6 +145,48 @@
     } catch (err) {
       console.error("Failed to fetch status:", err);
     }
+  }
+
+  function startVideoFeed() {
+    const streamUrl = `${baseUrl}/api/v1/camera/stream`;
+    if (liveFeedEl.dataset.activeSrc === streamUrl && !usingSnapshotFallback) {
+      return;
+    }
+    usingSnapshotFallback = false;
+    liveFeedEl.dataset.activeSrc = streamUrl;
+    liveFeedEl.onerror = () => {
+      // Fallback to rapid JPEG snapshot polling if MJPEG stream fails/stalls
+      if (!usingSnapshotFallback) {
+        usingSnapshotFallback = true;
+        startSnapshotPolling();
+      }
+    };
+    liveFeedEl.onload = () => {
+      liveFeedEl.style.display = "block";
+      feedOfflineEl.style.display = "none";
+    };
+    liveFeedEl.src = streamUrl;
+    liveFeedEl.style.display = "block";
+    feedOfflineEl.style.display = "none";
+  }
+
+  function startSnapshotPolling() {
+    if (snapshotTimer) clearInterval(snapshotTimer);
+    snapshotTimer = setInterval(() => {
+      liveFeedEl.src = `${baseUrl}/api/v1/camera/latest.jpg?t=${Date.now()}`;
+    }, 120);
+  }
+
+  function stopVideoFeed() {
+    if (snapshotTimer) {
+      clearInterval(snapshotTimer);
+      snapshotTimer = null;
+    }
+    usingSnapshotFallback = false;
+    liveFeedEl.style.display = "none";
+    feedOfflineEl.style.display = "block";
+    liveFeedEl.removeAttribute("src");
+    delete liveFeedEl.dataset.activeSrc;
   }
 
   function connectWs() {

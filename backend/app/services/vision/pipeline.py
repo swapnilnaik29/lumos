@@ -1,8 +1,7 @@
-"""Background vision processing pipeline (MediaPipe Pose + Hands).
+"""Background vision processing pipeline (MediaPipe Pose + MediaPipe Hands).
 
 Reads strictly from CameraIngestionService (hardware-independent).
-Processes the latest frame without accumulating backlog and broadcasts
-WebSocket state/gesture events to connected clients.
+Processes the latest available frame without backlog.
 """
 
 from __future__ import annotations
@@ -48,30 +47,7 @@ class VisionPipeline:
         self._stop_event.clear()
         self._thread = threading.Thread(target=self._run_loop, name="lumos-vision", daemon=True)
         self._thread.start()
-        logger.info("VisionPipeline background worker started (device=%s)", self._inference_device)
-
-    @staticmethod
-    def _preprocess_to_rgb(frame_bgr, inference_device: str):
-        """Use GPU (OpenCV CUDA / PyTorch CUDA) when verified; fallback to CPU."""
-        if inference_device == "cuda":
-            try:
-                if cv2.cuda.getCudaEnabledDeviceCount() > 0:
-                    gpu_mat = cv2.cuda_GpuMat()
-                    gpu_mat.upload(frame_bgr)
-                    rgb_gpu = cv2.cuda.cvtColor(gpu_mat, cv2.COLOR_BGR2RGB)
-                    return rgb_gpu.download()
-            except Exception:
-                pass
-            try:
-                import torch  # type: ignore
-
-                if torch.cuda.is_available():
-                    t = torch.from_numpy(frame_bgr).to("cuda", non_blocking=True)
-                    rgb_t = t[:, :, [2, 1, 0]].contiguous()
-                    return rgb_t.cpu().numpy()
-            except Exception:
-                pass
-        return cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        logger.info("VisionPipeline background worker started (MediaPipe Pose + Hands, device=%s)", self._inference_device)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -138,7 +114,6 @@ class VisionPipeline:
                 now_mono = time.monotonic()
 
                 if packet is None:
-                    # Periodic session timer tick even when no camera frame arrives
                     if (now_mono - last_timer_tick) >= 1.0:
                         last_timer_tick = now_mono
                         with SessionLocal() as db:
@@ -149,7 +124,7 @@ class VisionPipeline:
                     continue
 
                 t0 = time.perf_counter()
-                rgb = self._preprocess_to_rgb(packet.frame_bgr, self._inference_device)
+                rgb = cv2.cvtColor(packet.frame_bgr, cv2.COLOR_BGR2RGB)
                 rgb.flags.writeable = False
 
                 pose_res = mp_pose.process(rgb)
@@ -190,7 +165,6 @@ class VisionPipeline:
                     if gesture is not None:
                         self._handle_gesture(db, gesture.name)
 
-                    # Broadcast full state snapshot at ~2 Hz or immediately on mode/focus change
                     if (
                         flags["mode_changed"]
                         or flags["focus_changed"]
@@ -250,22 +224,22 @@ class VisionPipeline:
                 channels=["display", "app"],
             )
             logger.info("Hand phone (shaka) gesture detected")
-        elif gesture_name in ("namaste", "nice_sign"):
-            session_engine.latest_gesture = gesture_name
-            session_engine.latest_gesture_status = f"{gesture_name}_detected"
+        elif gesture_name == "nice_sign":
+            session_engine.latest_gesture = "nice_sign"
+            session_engine.latest_gesture_status = "nice_sign_detected"
             self._emit_ws(
                 "gesture_feedback",
                 {
-                    "gesture": gesture_name,
+                    "gesture": "nice_sign",
                     "allowed": True,
                     "enabled": True,
-                    "status": f"{gesture_name}_detected",
-                    "animation": gesture_name,
+                    "status": "nice_sign_detected",
+                    "animation": "nice_sign",
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                 },
                 channels=["display", "app"],
             )
-            logger.info("Gesture detected: %s", gesture_name)
+            logger.info("Gesture detected: nice_sign")
         elif gesture_name in ("posture_toggle", "posture_on", "posture_off"):
             req_enable = None if gesture_name == "posture_toggle" else (gesture_name == "posture_on")
             allowed, status_msg, new_enabled = session_engine.apply_posture_gesture(db, enable=req_enable)

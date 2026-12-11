@@ -38,7 +38,7 @@ class AlarmsScreen extends StatelessWidget {
             children: [
               Text(
                 existing == null ? 'New Alarm' : 'Edit Alarm',
-                style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: LumosTheme.navy),
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: LumosTheme.navy),
               ),
               const SizedBox(height: 14),
               TextField(
@@ -61,10 +61,10 @@ class AlarmsScreen extends StatelessWidget {
                     final picked = await showTimePicker(context: ctx, initialTime: selectedTime);
                     if (picked != null) setS(() => selectedTime = picked);
                   },
-                  icon: const Icon(Icons.access_time),
+                  icon: Icon(Icons.access_time),
                   label: Text(
                     'Time: ${selectedTime.hour.toString().padLeft(2, '0')}:${selectedTime.minute.toString().padLeft(2, '0')}',
-                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
                   ),
                 ),
               ),
@@ -101,11 +101,11 @@ class AlarmsScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: LumosTheme.bg,
+      backgroundColor: Colors.transparent,
       floatingActionButton: FloatingActionButton.extended(
         onPressed: () => _openEditor(context),
-        icon: const Icon(Icons.alarm_add),
-        label: const Text('Alarm'),
+        icon: Icon(Icons.alarm_add),
+        label: Text('Alarm'),
       ),
       body: AnimatedBuilder(
         animation: api,
@@ -116,7 +116,7 @@ class AlarmsScreen extends StatelessWidget {
               .toList();
 
           if (alarms.isEmpty) {
-            return const Center(
+            return Center(
               child: Text(
                 'No alarms yet.\nTap + Alarm to schedule one.',
                 textAlign: TextAlign.center,
@@ -142,7 +142,7 @@ class AlarmsScreen extends StatelessWidget {
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        const Text(
+                        Text(
                           'NEXT ALARM',
                           style: TextStyle(
                             fontSize: 11,
@@ -160,7 +160,7 @@ class AlarmsScreen extends StatelessWidget {
                     ),
                     Text(
                       nextAlarm.timeHhmm,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 38,
                         fontWeight: FontWeight.w800,
                         color: LumosTheme.navy,
@@ -171,7 +171,7 @@ class AlarmsScreen extends StatelessWidget {
                       children: [
                         Text(
                           nextAlarm.label,
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 15,
                             fontWeight: FontWeight.w600,
                             color: LumosTheme.navy,
@@ -180,11 +180,11 @@ class AlarmsScreen extends StatelessWidget {
                         Row(
                           children: [
                             IconButton(
-                              icon: const Icon(Icons.edit_outlined, size: 20, color: LumosTheme.navy),
+                              icon: Icon(Icons.edit_outlined, size: 20, color: LumosTheme.navy),
                               onPressed: () => _openEditor(context, existing: nextAlarm),
                             ),
                             IconButton(
-                              icon: const Icon(Icons.delete_outline, size: 20, color: LumosTheme.navy),
+                              icon: Icon(Icons.delete_outline, size: 20, color: LumosTheme.navy),
                               onPressed: () => api.deleteAlarm(nextAlarm.id),
                             ),
                           ],
@@ -222,11 +222,11 @@ class AlarmsScreen extends StatelessWidget {
                           onChanged: (v) => api.toggleAlarm(a.id, v),
                         ),
                         IconButton(
-                          icon: const Icon(Icons.edit_outlined, size: 20, color: LumosTheme.navy),
+                          icon: Icon(Icons.edit_outlined, size: 20, color: LumosTheme.navy),
                           onPressed: () => _openEditor(context, existing: a),
                         ),
                         IconButton(
-                          icon: const Icon(Icons.delete_outline, size: 20, color: LumosTheme.navy),
+                          icon: Icon(Icons.delete_outline, size: 20, color: LumosTheme.navy),
                           onPressed: () => api.deleteAlarm(a.id),
                         ),
                       ],

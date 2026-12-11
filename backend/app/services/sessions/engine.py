@@ -44,6 +44,8 @@ class SessionFocusEngine:
         self._focus_active: bool = False
         self._pause_reason: str | None = None
         self._open_focus_interval_id: int | None = None
+        self._manual_paused: bool = False
+        self._paused_at: datetime | None = None
 
         # Open observation interval IDs for analytics persistence
         self._open_posture_event_id: int | None = None
@@ -189,6 +191,8 @@ class SessionFocusEngine:
             self._last_tick_at = None
             self._focus_active = False
             self._pause_reason = None
+            self._manual_paused = False
+            self._paused_at = None
 
             db.commit()
             if session is not None:
@@ -200,6 +204,44 @@ class SessionFocusEngine:
                     session.focused_seconds,
                     session.break_seconds,
                 )
+            return session
+
+    def pause_session(self, db: Session) -> StudySession | None:
+        """Pause the active Study/Pomodoro session without ending it."""
+        with self._lock:
+            if self._active_session_id is None or self._manual_paused:
+                return db.get(StudySession, self._active_session_id) if self._active_session_id else None
+            now = self._utcnow()
+            self._tick_locked(db, now)
+            self._manual_paused = True
+            self._paused_at = now
+            self._focus_active = False
+            self._pause_reason = "user_paused"
+            self._close_open_focus_interval(db, now)
+            db.commit()
+            session = db.get(StudySession, self._active_session_id)
+            logger.info("Paused session id=%s", self._active_session_id)
+            return session
+
+    def resume_session(self, db: Session) -> StudySession | None:
+        """Resume a manually paused Study/Pomodoro session."""
+        with self._lock:
+            if self._active_session_id is None:
+                return None
+            if not self._manual_paused:
+                return db.get(StudySession, self._active_session_id)
+            now = self._utcnow()
+            if self._paused_at is not None and self._phase_started_at is not None:
+                paused_duration = now - self._as_utc(self._paused_at)
+                self._phase_started_at = self._as_utc(self._phase_started_at) + paused_duration
+            self._last_tick_at = now
+            self._manual_paused = False
+            self._paused_at = None
+            self._pause_reason = "awaiting_focus_conditions" if self._mode == "study" else "break_mode"
+            self._evaluate_focus_gate_locked(db, now)
+            db.commit()
+            session = db.get(StudySession, self._active_session_id)
+            logger.info("Resumed session id=%s", self._active_session_id)
             return session
 
     def process_vision_observation(
@@ -264,7 +306,7 @@ class SessionFocusEngine:
             return changed
 
     def _tick_locked(self, db: Session, now: datetime) -> bool:
-        if self._active_session_id is None or self._last_tick_at is None:
+        if self._active_session_id is None or self._last_tick_at is None or self._manual_paused:
             return False
 
         dt = max(0.0, (now - self._as_utc(self._last_tick_at)).total_seconds())
@@ -359,11 +401,13 @@ class SessionFocusEngine:
             logger.info("Pomodoro session=%s returned to study cycle=%s", session.id, self._current_cycle)
 
     def _evaluate_focus_gate_locked(self, db: Session, now: datetime) -> bool:
-        if self._active_session_id is None or self._mode != "study":
+        if self._active_session_id is None or self._mode != "study" or self._manual_paused:
             if self._focus_active:
                 self._focus_active = False
                 self._close_open_focus_interval(db, now)
                 return True
+            if self._manual_paused and self._active_session_id is not None:
+                self._pause_reason = "user_paused"
             return False
 
         # Four mandatory conditions:
@@ -570,8 +614,9 @@ class SessionFocusEngine:
             phase_elapsed = 0.0
             phase_remaining: float | None = None
             if self._phase_started_at is not None:
+                ref_now = self._as_utc(self._paused_at) if (self._manual_paused and self._paused_at is not None) else now
                 phase_elapsed = max(
-                    0.0, (now - self._as_utc(self._phase_started_at)).total_seconds()
+                    0.0, (ref_now - self._as_utc(self._phase_started_at)).total_seconds()
                 )
                 if self._phase_planned_seconds is not None:
                     phase_remaining = max(0.0, self._phase_planned_seconds - phase_elapsed)

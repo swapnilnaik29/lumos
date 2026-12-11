@@ -1,17 +1,13 @@
 """Temporary laptop webcam publisher for LUMOS.
 
-Captures frames from the local webcam, resizes and JPEG-encodes them, and
-posts them to POST /api/v1/camera/frame at ~10 FPS using a latest-frame slot.
-In production, this script is replaced by ESP32-CAM firmware using the exact
-same backend endpoint and payload contract.
+Captures frames at the webcam's maximum rate and streams the latest frame
+as fast as the network/backend can accept it (no artificial FPS sleep).
 """
 
 from __future__ import annotations
 
 import logging
-import queue
 import signal
-import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -37,17 +33,18 @@ class LatestJpegSlot:
 
 
 class LaptopCameraPublisher:
-    """Captures webcam frames and uploads them strictly in a bounded FIFO queue."""
+    """Captures webcam frames at max rate and uploads the latest frame."""
 
     def __init__(self, config: CameraPublisherConfig) -> None:
         self.config = config
         self._stop_event = threading.Event()
-        self._queue: queue.Queue[LatestJpegSlot] = queue.Queue(maxsize=16)
+        self._slot_lock = threading.Lock()
+        self._slot_event = threading.Event()
+        self._latest: LatestJpegSlot | None = None
 
     def _capture_loop(self) -> None:
         cap: cv2.VideoCapture | None = None
         sequence = 0
-        interval = 1.0 / max(1.0, self.config.target_fps)
         fps_counter = 0
         fps_window_start = time.monotonic()
 
@@ -62,19 +59,17 @@ class LaptopCameraPublisher:
                 cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.config.frame_width)
                 cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.config.frame_height)
                 logger.info(
-                    "Webcam connected (%dx%d, target %.1f FPS)",
+                    "Webcam connected (%dx%d, max-FPS streaming)",
                     self.config.frame_width,
                     self.config.frame_height,
-                    self.config.target_fps,
                 )
 
-            loop_start = time.monotonic()
             ok, frame = cap.read()
             if not ok or frame is None:
                 logger.warning("Webcam frame read failed; reopening camera")
                 cap.release()
                 cap = None
-                time.sleep(0.5)
+                time.sleep(0.25)
                 continue
 
             resized = cv2.resize(
@@ -94,15 +89,9 @@ class LaptopCameraPublisher:
                     timestamp=time.time(),
                     jpeg_bytes=buf.tobytes(),
                 )
-                if self._queue.full():
-                    try:
-                        self._queue.get_nowait()
-                    except queue.Empty:
-                        pass
-                try:
-                    self._queue.put_nowait(pkt)
-                except queue.Full:
-                    pass
+                with self._slot_lock:
+                    self._latest = pkt
+                    self._slot_event.set()
 
                 fps_counter += 1
                 now = time.monotonic()
@@ -111,11 +100,6 @@ class LaptopCameraPublisher:
                     logger.info("Capture FPS: %.2f (seq=%d)", actual_fps, sequence)
                     fps_counter = 0
                     fps_window_start = now
-
-            elapsed = time.monotonic() - loop_start
-            sleep_for = interval - elapsed
-            if sleep_for > 0:
-                time.sleep(sleep_for)
 
         if cap is not None:
             cap.release()
@@ -128,9 +112,15 @@ class LaptopCameraPublisher:
         connected_logged = False
 
         while not self._stop_event.is_set():
-            try:
-                pkt = self._queue.get(timeout=0.5)
-            except queue.Empty:
+            if not self._slot_event.wait(timeout=0.5):
+                continue
+
+            with self._slot_lock:
+                pkt = self._latest
+                self._latest = None
+                self._slot_event.clear()
+
+            if pkt is None:
                 continue
 
             try:
@@ -160,9 +150,7 @@ class LaptopCameraPublisher:
                 if connected_logged:
                     logger.warning("Backend disconnected (%s); reconnecting...", exc)
                     connected_logged = False
-                else:
-                    logger.debug("Waiting for backend (%s)...", exc)
-                time.sleep(1.0)
+                time.sleep(0.5)
 
     def run(self) -> None:
         cap_thread = threading.Thread(target=self._capture_loop, name="cam-capture", daemon=True)

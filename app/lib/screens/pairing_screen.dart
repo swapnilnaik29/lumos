@@ -89,14 +89,14 @@ class _PairingScreenState extends State<PairingScreen> {
 
     return Scaffold(
       backgroundColor: LumosTheme.bg,
-      appBar: AppBar(title: const Text('Pair LUMOS Display')),
+      appBar: AppBar(title: Text('Pair LUMOS Display')),
       body: ListView(
         padding: const EdgeInsets.all(18),
         children: [
           Container(
             padding: const EdgeInsets.all(16),
             decoration: LumosTheme.softCard(color: LumosTheme.lavenderSoft),
-            child: const Text(
+            child: Text(
               'Connect your phone to the LUMOS backend and scan the QR code shown on the desk display.',
               style: TextStyle(color: LumosTheme.navy, fontSize: 13),
             ),
@@ -139,7 +139,7 @@ class _PairingScreenState extends State<PairingScreen> {
                           ),
                         );
                       },
-                      child: const Text('Set'),
+                      child: Text('Set'),
                     ),
                   ],
                 ),
@@ -207,7 +207,7 @@ class _PairingScreenState extends State<PairingScreen> {
                   children: [
                     OutlinedButton(
                       onPressed: _fetchActiveQrForDesktop,
-                      child: const Text('Load Display QR'),
+                      child: Text('Load Display QR'),
                     ),
                     const SizedBox(width: 12),
                     Expanded(
@@ -230,7 +230,7 @@ class _PairingScreenState extends State<PairingScreen> {
           ),
           if (_error != null) ...[
             const SizedBox(height: 12),
-            Text(_error!, style: const TextStyle(color: Colors.red)),
+            Text(_error!, style: TextStyle(color: Colors.red)),
           ],
         ],
       ),

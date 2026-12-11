@@ -41,6 +41,17 @@
 
     <section class="card">
       <div class="card-header">
+        <h2>Live Camera Feed</h2>
+        <span class="hint" id="feedHint">Streaming from active camera source</span>
+      </div>
+      <div class="video-wrap">
+        <img id="liveFeed" alt="Live Camera Feed" />
+        <p id="feedOffline" class="muted">Waiting for camera frames...</p>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
         <h2>Registered Devices</h2>
         <span class="hint">Connectivity is strictly derived from heartbeat freshness, separate from administrative enablement.</span>
       </div>

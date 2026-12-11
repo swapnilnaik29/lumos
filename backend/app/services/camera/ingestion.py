@@ -1,7 +1,8 @@
 """Hardware-independent camera frame ingestion service.
 
-Processes incoming frames strictly in a bounded FIFO queue so frames are
-handled in arrival order without unbounded memory growth.
+Uses a latest-frame slot (capacity 1): if a new frame arrives before the
+previous frame was picked up by vision processing, the stale frame is discarded
+so the backend always processes only what it can keep up with.
 """
 
 from __future__ import annotations
@@ -32,13 +33,12 @@ class FramePacket:
 
 
 class CameraIngestionService:
-    """Thread-safe bounded FIFO frame queue and camera metrics."""
+    """Thread-safe latest-frame buffer and camera metrics."""
 
     def __init__(self, max_queue_size: int | None = None) -> None:
-        settings = get_settings()
-        self._max_size = max(1, max_queue_size or settings.camera_queue_max_size)
         self._lock = threading.Lock()
-        self._queue: deque[FramePacket] = deque()
+        self._latest_frame: FramePacket | None = None
+        self._latest_jpeg: bytes | None = None
         self._has_frames = threading.Event()
         self._total_received: int = 0
         self._total_dropped: int = 0
@@ -52,10 +52,7 @@ class CameraIngestionService:
         sequence: int,
         client_timestamp: float,
     ) -> tuple[bool, bool]:
-        """Decode JPEG bytes and enqueue strictly at the tail of the FIFO queue.
-
-        Returns (accepted, dropped_oldest_due_to_full_queue).
-        """
+        """Decode JPEG bytes and store as the latest frame, dropping any stale unconsumed frame."""
         arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
         frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if frame is None:
@@ -74,40 +71,36 @@ class CameraIngestionService:
             frame_bgr=frame,
         )
 
-        dropped_oldest = False
+        dropped_previous = False
         with self._lock:
-            if len(self._queue) >= self._max_size:
-                self._queue.popleft()
+            if self._latest_frame is not None:
                 self._total_dropped += 1
-                dropped_oldest = True
-            self._queue.append(packet)
+                dropped_previous = True
+            self._latest_frame = packet
+            self._latest_jpeg = jpeg_bytes
             self._total_received += 1
             self._last_received_monotonic = now_mono
             self._recent_timestamps.append(now_mono)
             self._has_frames.set()
 
-        return True, dropped_oldest
+        return True, dropped_previous
 
     def pop_next(self, timeout: float = 0.2) -> FramePacket | None:
-        """Wait briefly for a queued frame and pop strictly from the front (FIFO)."""
+        """Wait briefly for a frame and pop the latest available frame."""
         if not self._has_frames.wait(timeout=timeout):
             return None
         with self._lock:
-            if not self._queue:
-                self._has_frames.clear()
-                return None
-            pkt = self._queue.popleft()
-            if not self._queue:
-                self._has_frames.clear()
+            pkt = self._latest_frame
+            self._latest_frame = None
+            self._has_frames.clear()
             return pkt
 
     def pop_latest(self, timeout: float = 0.2) -> FramePacket | None:
-        """Backward-compatible alias delegating to strict FIFO pop_next."""
         return self.pop_next(timeout=timeout)
 
-    def queue_size(self) -> int:
+    def get_latest_jpeg(self) -> bytes | None:
         with self._lock:
-            return len(self._queue)
+            return self._latest_jpeg
 
     def is_connected(self) -> bool:
         settings = get_settings()
@@ -130,8 +123,6 @@ class CameraIngestionService:
             return {
                 "connected": self.is_connected(),
                 "fps": self.get_fps(),
-                "queue_size": len(self._queue),
-                "max_queue_size": self._max_size,
                 "total_received": self._total_received,
                 "total_dropped": self._total_dropped,
             }

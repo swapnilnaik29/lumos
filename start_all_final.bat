@@ -1,0 +1,36 @@
+@echo off
+setlocal
+set "ROOT=%~dp0"
+
+echo Starting LUMOS Backend + Admin (Production / Hardware Mode) from %ROOT%
+echo (Laptop camera and laptop Pygame display are NOT launched by this script.)
+
+REM Detect LAN IPv4 address dynamically
+for /f "usebackq delims=" %%I in (`powershell -NoProfile -Command "(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' -and $_.PrefixOrigin -ne 'WellKnown' } | Select-Object -First 1 -ExpandProperty IPAddress)"`) do set "LAN_IP=%%I"
+if "%LAN_IP%"=="" set "LAN_IP=<YOUR_LAN_IP>"
+
+REM 1. FastAPI Backend (0.0.0.0:8000 - accessible from localhost and LAN)
+start "LUMOS Backend" cmd /k "cd /d "%ROOT%backend" && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+
+REM Brief pause so backend binds port 8000 before Admin opens
+timeout /t 3 /nobreak > nul
+
+REM 2. Admin Web Frontend (0.0.0.0:8080 - accessible from localhost and LAN)
+start "LUMOS Admin" cmd /k "cd /d "%ROOT%admin_frontend" && python -m http.server 8080 --bind 0.0.0.0"
+
+REM Open Admin Dashboard in default browser
+start "" "http://127.0.0.1:8080"
+
+echo.
+echo LUMOS Backend + Admin launched:
+echo   - Backend API (Local): http://127.0.0.1:8000/api/health
+echo   - Backend API (LAN):   http://%LAN_IP%:8000/api/health
+echo   - Camera Endpoint:     http://%LAN_IP%:8000/api/v1/camera/frame
+echo   - Swipe Endpoint:      http://%LAN_IP%:8000/swipe
+echo   - Admin (Local):       http://127.0.0.1:8080
+echo   - Admin (LAN):         http://%LAN_IP%:8080
+echo.
+echo Configure ESP32-CAM BACKEND_HOST and Raspberry Pi Pygame backend URL to: %LAN_IP%
+echo If LAN devices cannot reach port 8000/8080, run scripts\allow_lan_firewall.bat once.
+echo.
+endlocal

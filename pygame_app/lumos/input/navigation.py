@@ -9,6 +9,7 @@ SCREEN_NAMES = [
     "reminders",
     "todo",
     "alarms",
+    "analytics",
 ]
 
 

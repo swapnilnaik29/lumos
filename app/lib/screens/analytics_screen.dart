@@ -6,8 +6,9 @@ import '../theme/lumos_theme.dart';
 
 class AnalyticsScreen extends StatefulWidget {
   final LumosApiService api;
+  final bool embedded;
 
-  const AnalyticsScreen({super.key, required this.api});
+  const AnalyticsScreen({super.key, required this.api, this.embedded = false});
 
   @override
   State<AnalyticsScreen> createState() => _AnalyticsScreenState();
@@ -61,16 +62,13 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: LumosTheme.bg,
-      appBar: AppBar(title: const Text('Insights & History')),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : RefreshIndicator(
-              onRefresh: _refresh,
-              child: ListView(
-                padding: const EdgeInsets.all(18),
-                children: [
+    final content = _loading
+        ? Center(child: CircularProgressIndicator())
+        : RefreshIndicator(
+            onRefresh: _refresh,
+            child: ListView(
+              padding: const EdgeInsets.all(18),
+              children: [
                   if (_fromCache)
                     Container(
                       margin: const EdgeInsets.only(bottom: 12),
@@ -78,12 +76,12 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
                       decoration: LumosTheme.softCard(color: LumosTheme.yellowSoft, radius: 14),
                       child: Row(
                         children: [
-                          const Icon(Icons.offline_bolt_outlined, color: LumosTheme.navy, size: 18),
+                          Icon(Icons.offline_bolt_outlined, color: LumosTheme.navy, size: 18),
                           const SizedBox(width: 8),
                           Expanded(
                             child: Text(
                               'Offline — showing cached data${_cachedAt != null ? ' ($_cachedAt)' : ''}',
-                              style: const TextStyle(color: LumosTheme.navy, fontSize: 12, fontWeight: FontWeight.w600),
+                              style: TextStyle(color: LumosTheme.navy, fontSize: 12, fontWeight: FontWeight.w600),
                             ),
                           ),
                         ],
@@ -93,7 +91,7 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
                     Container(
                       padding: const EdgeInsets.all(16),
                       decoration: LumosTheme.softCard(color: LumosTheme.white),
-                      child: Text(_error!, style: const TextStyle(color: LumosTheme.muted)),
+                      child: Text(_error!, style: TextStyle(color: LumosTheme.muted)),
                     ),
                   if (_summary != null) ...[
                     GridView.count(
@@ -120,16 +118,43 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
                     ),
                     const SizedBox(height: 16),
                   ],
-                  const Text(
-                    'Recent Sessions',
-                    style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16, color: LumosTheme.navy),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        'Recent Sessions',
+                        style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16, color: LumosTheme.navy),
+                      ),
+                      if (_history.isNotEmpty)
+                        TextButton.icon(
+                          onPressed: () async {
+                            final ok = await showDialog<bool>(
+                              context: context,
+                              builder: (ctx) => AlertDialog(
+                                title: Text('Delete All Sessions?'),
+                                content: Text('This removes all completed study session records.'),
+                                actions: [
+                                  TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text('Cancel')),
+                                  FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text('Delete All')),
+                                ],
+                              ),
+                            );
+                            if (ok == true) {
+                              await widget.api.clearSessionHistory();
+                              await _refresh();
+                            }
+                          },
+                          icon: Icon(Icons.delete_sweep_outlined, size: 18, color: LumosTheme.navy),
+                          label: Text('Clear All', style: TextStyle(color: LumosTheme.navy)),
+                        ),
+                    ],
                   ),
                   const SizedBox(height: 10),
                   if (_history.isEmpty)
                     Container(
                       padding: const EdgeInsets.all(18),
                       decoration: LumosTheme.softCard(color: LumosTheme.white),
-                      child: const Text('No study sessions recorded yet.', style: TextStyle(color: LumosTheme.muted)),
+                      child: Text('No study sessions recorded yet.', style: TextStyle(color: LumosTheme.muted)),
                     )
                   else
                     ..._history.map(
@@ -146,18 +171,33 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
                           ),
                           title: Text(
                             '${s.sessionType[0].toUpperCase()}${s.sessionType.substring(1)} • ${s.status}',
-                            style: const TextStyle(fontWeight: FontWeight.w600, color: LumosTheme.navy),
+                            style: TextStyle(fontWeight: FontWeight.w600, color: LumosTheme.navy),
                           ),
                           subtitle: Text(
                             'Focused: ${_fmt(s.focusedSeconds)}  •  Elapsed: ${_fmt(s.elapsedSeconds)}',
-                            style: const TextStyle(color: LumosTheme.muted, fontSize: 12),
+                            style: TextStyle(color: LumosTheme.muted, fontSize: 12),
                           ),
+                          trailing: s.status == 'active'
+                              ? null
+                              : IconButton(
+                                  icon: Icon(Icons.delete_outline, color: LumosTheme.navy, size: 20),
+                                  onPressed: () async {
+                                    await widget.api.deleteSession(s.id);
+                                    await _refresh();
+                                  },
+                                ),
                         ),
                       ),
                     ),
                 ],
               ),
-            ),
+            );
+
+    if (widget.embedded) return content;
+    return Scaffold(
+      backgroundColor: LumosTheme.bg,
+      appBar: AppBar(title: Text('Insights & History')),
+      body: content,
     );
   }
 
@@ -169,9 +209,9 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          Text(label, style: const TextStyle(fontSize: 12, color: LumosTheme.muted, fontWeight: FontWeight.w600)),
+          Text(label, style: TextStyle(fontSize: 12, color: LumosTheme.muted, fontWeight: FontWeight.w600)),
           const SizedBox(height: 6),
-          Text(value, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: LumosTheme.navy)),
+          Text(value, style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: LumosTheme.navy)),
         ],
       ),
     );

@@ -123,26 +123,22 @@ def test_qr_pairing_and_reset(client: TestClient) -> None:
     assert reset_resp.json()["registered"] is False
 
 
-def test_camera_bounded_fifo_queue() -> None:
-    svc = CameraIngestionService(max_queue_size=2)
+def test_camera_latest_frame_drops_stale() -> None:
+    svc = CameraIngestionService()
     img = np.zeros((120, 160, 3), dtype=np.uint8)
     ok, buf = cv2.imencode(".jpg", img)
     assert ok
     jpeg = buf.tobytes()
 
     acc1, drop1 = svc.ingest_jpeg(jpeg, "cam-test", 1, 100.0)
-    acc2, drop2 = svc.ingest_jpeg(jpeg, "cam-test", 2, 100.1)
     assert acc1 is True and drop1 is False
-    assert acc2 is True and drop2 is False
 
-    # 3rd frame when queue full (max_queue_size=2) drops oldest (seq 1) and keeps FIFO [2, 3]
-    acc3, drop3 = svc.ingest_jpeg(jpeg, "cam-test", 3, 100.2)
-    assert acc3 is True and drop3 is True
+    # 2nd frame arrives before 1st is consumed -> stale frame 1 is dropped, latest (2) is kept
+    acc2, drop2 = svc.ingest_jpeg(jpeg, "cam-test", 2, 100.1)
+    assert acc2 is True and drop2 is True
 
-    pkt_first = svc.pop_next(timeout=0.1)
-    pkt_second = svc.pop_next(timeout=0.1)
-    assert pkt_first is not None and pkt_first.sequence == 2
-    assert pkt_second is not None and pkt_second.sequence == 3
+    pkt = svc.pop_next(timeout=0.1)
+    assert pkt is not None and pkt.sequence == 2
     assert svc.pop_next(timeout=0.05) is None
 
 
@@ -311,14 +307,14 @@ def test_palm_requires_05s_arming_and_zone_crossing_swipe() -> None:
     assert ev is not None
     assert ev.name == "swipe_right"
 
-    # Hand phone (shaka) gesture after 0.5s dwell triggers hand_phone
+    # Hand phone (shaka) gesture after 0.15s dwell triggers hand_phone
     assert det.update(make_hand_phone(0.5, 0.5), now_mono=12.0) is None
-    ev_phone = det.update(make_hand_phone(0.5, 0.5), now_mono=12.55)
+    ev_phone = det.update(make_hand_phone(0.5, 0.5), now_mono=12.18)
     assert ev_phone is not None
     assert ev_phone.name == "hand_phone"
 
 
-def test_namaste_and_nice_sign_gestures() -> None:
+def test_nice_sign_gesture_and_no_namaste() -> None:
     class Pt:
         def __init__(self, x: float, y: float) -> None:
             self.x = x
@@ -344,16 +340,58 @@ def test_namaste_and_nice_sign_gestures() -> None:
 
     det = GestureDetector()
 
-    # Nice sign 👌 after 0.5s dwell
+    # Nice sign 👌 after 0.15s dwell
     assert det.update(make_nice_sign(0.5, 0.5), now_mono=20.0) is None
-    ev_nice = det.update(make_nice_sign(0.5, 0.5), now_mono=20.55)
+    ev_nice = det.update(make_nice_sign(0.5, 0.5), now_mono=20.18)
     assert ev_nice is not None
     assert ev_nice.name == "nice_sign"
 
-    # Namaste (two upright palms pressed together) after 0.4s dwell
+    # Two upright palms no longer emit namaste
     h1 = make_upright_palm(0.49, 0.5)
     h2 = make_upright_palm(0.51, 0.5)
     assert det.update_hands([h1, h2], now_mono=22.0) is None
-    ev_nam = det.update_hands([h1, h2], now_mono=22.45)
-    assert ev_nam is not None
-    assert ev_nam.name == "namaste"
+    assert det.update_hands([h1, h2], now_mono=22.5) is None
+
+
+def test_delete_session_and_clear_history(client: TestClient) -> None:
+    s1 = client.post("/api/sessions/start", json={"session_type": "simple"}).json()
+    client.post("/api/sessions/stop")
+    s2 = client.post("/api/sessions/start", json={"session_type": "simple"}).json()
+    client.post("/api/sessions/stop")
+
+    hist = client.get("/api/sessions/history").json()
+    assert len(hist) == 2
+
+    del_one = client.delete(f"/api/sessions/{s1['id']}")
+    assert del_one.status_code == 200
+    assert del_one.json()["deleted"] is True
+
+    hist_after_one = client.get("/api/sessions/history").json()
+    assert len(hist_after_one) == 1
+    assert hist_after_one[0]["id"] == s2["id"]
+
+    clear_all = client.delete("/api/sessions")
+    assert clear_all.status_code == 200
+    assert clear_all.json()["deleted_sessions"] == 1
+    assert client.get("/api/sessions/history").json() == []
+
+
+def test_ui_theme_sync_and_camera_latest_jpeg(client: TestClient) -> None:
+    resp = client.put("/api/profile", json={"ui_theme": "winter"})
+    assert resp.status_code == 200
+    assert resp.json()["ui_theme"] == "winter"
+
+    disp = client.get("/api/display/state")
+    assert disp.status_code == 200
+    assert disp.json()["ui_theme"] == "winter"
+
+    img = np.zeros((120, 160, 3), dtype=np.uint8)
+    _, buf = cv2.imencode(".jpg", img)
+    client.post(
+        "/api/v1/camera/frame",
+        data={"device_id": "cam-01", "sequence": "1", "timestamp": "1.0"},
+        files={"frame": ("frame.jpg", io.BytesIO(buf.tobytes()), "image/jpeg")},
+    )
+    jpg_resp = client.get("/api/v1/camera/latest.jpg")
+    assert jpg_resp.status_code == 200
+    assert jpg_resp.headers["content-type"] == "image/jpeg"

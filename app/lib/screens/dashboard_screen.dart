@@ -24,13 +24,71 @@ class _DashboardScreenState extends State<DashboardScreen> {
   bool _busy = false;
   late Timer _clockTimer;
   DateTime _now = DateTime.now();
+  int _localTimerTickOffset = 0;
+  int _localSwTickOffset = 0;
 
   @override
   void initState() {
     super.initState();
-    _clockTimer = Timer.periodic(const Duration(seconds: 15), (_) {
-      if (mounted) setState(() => _now = DateTime.now());
+    _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      final dt = widget.api.snapshot?['desk_timer'] as Map<String, dynamic>?;
+      final sw = dt?['stopwatch'] as Map<String, dynamic>?;
+      final tm = dt?['timer'] as Map<String, dynamic>?;
+      final swRunning = sw?['state'] == 'running';
+      final tmRunning = tm?['state'] == 'running';
+      if (tmRunning) {
+        final baseRem = ((tm?['remaining_seconds'] as num?) ?? 0).toInt();
+        if (baseRem - _localTimerTickOffset <= 1) {
+          widget.api.fetchSnapshot();
+        }
+      }
+      setState(() {
+        _now = DateTime.now();
+        _localSwTickOffset = swRunning ? _localSwTickOffset + 1 : 0;
+        _localTimerTickOffset = tmRunning ? _localTimerTickOffset + 1 : 0;
+      });
     });
+  }
+
+  Future<void> _openTimerDialog() async {
+    final minCtrl = TextEditingController(text: '5');
+    final mins = await showDialog<int>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Start Timer'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Wrap(
+              spacing: 8,
+              children: [1, 5, 10, 15, 25].map((m) {
+                return ActionChip(
+                  label: Text('${m}m'),
+                  onPressed: () => Navigator.pop(ctx, m),
+                );
+              }).toList(),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: minCtrl,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(labelText: 'Custom minutes'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, int.tryParse(minCtrl.text.trim()) ?? 5),
+            child: const Text('Start'),
+          ),
+        ],
+      ),
+    );
+    if (mins != null && mins > 0) {
+      await widget.api.deskTimerAction('timer/start', body: {'duration_seconds': mins * 60, 'label': '${mins}m Timer'});
+    }
   }
 
   @override
@@ -145,7 +203,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
               // Greeting + Date
               Text(
                 '${_greeting()}, $userName',
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 22,
                   fontWeight: FontWeight.w800,
                   color: LumosTheme.navy,
@@ -154,7 +212,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
               const SizedBox(height: 2),
               Text(
                 _dateLabel(),
-                style: const TextStyle(fontSize: 14, color: LumosTheme.muted),
+                style: TextStyle(fontSize: 14, color: LumosTheme.muted),
               ),
               const SizedBox(height: 16),
 
@@ -171,7 +229,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                         children: [
                           Text(
                             '$hh:$mm',
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 44,
                               fontWeight: FontWeight.w800,
                               color: LumosTheme.navy,
@@ -189,7 +247,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                             ),
                             child: Text(
                               '${mode[0].toUpperCase()}${mode.substring(1)} Mode',
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 12,
                                 fontWeight: FontWeight.w600,
                                 color: LumosTheme.navy,
@@ -212,13 +270,13 @@ class _DashboardScreenState extends State<DashboardScreen> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const Icon(Icons.wb_sunny_outlined, color: LumosTheme.navy, size: 22),
+                            Icon(Icons.wb_sunny_outlined, color: LumosTheme.navy, size: 22),
                             const SizedBox(height: 8),
                             Text(
                               weather != null
                                   ? '${(weather['temperature_c'] as num).toStringAsFixed(0)}°C'
                                   : '--°',
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 24,
                                 fontWeight: FontWeight.w800,
                                 color: LumosTheme.navy,
@@ -228,7 +286,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                               weather?['condition'] as String? ?? 'Tap to sync',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 12,
                                 fontWeight: FontWeight.w600,
                                 color: LumosTheme.navy,
@@ -238,7 +296,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                               weather?['location_name'] as String? ?? 'Local',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 11, color: LumosTheme.muted),
+                              style: TextStyle(fontSize: 11, color: LumosTheme.muted),
                             ),
                           ],
                         ),
@@ -249,42 +307,233 @@ class _DashboardScreenState extends State<DashboardScreen> {
               ),
               const SizedBox(height: 14),
 
-              // Task Progress + Next Reminder Row
+              // Stopwatch & Timer UI inside Clock Tab (no separate tab)
+              Builder(
+                builder: (context) {
+                  final dt = snap?['desk_timer'] as Map<String, dynamic>? ?? {};
+                  final sw = dt['stopwatch'] as Map<String, dynamic>? ?? {};
+                  final tm = dt['timer'] as Map<String, dynamic>? ?? {};
+                  final swState = sw['state'] as String? ?? 'idle';
+                  final tmState = tm['state'] as String? ?? 'idle';
+                  final swSec = ((sw['elapsed_seconds'] as num?)?.toInt() ?? 0) +
+                      (swState == 'running' ? _localSwTickOffset : 0);
+                  final tmDur = ((tm['duration_seconds'] as num?)?.toDouble() ?? 1.0).clamp(1.0, 999999.0);
+                  final tmBaseRem = (tm['remaining_seconds'] as num?)?.toInt() ?? 0;
+                  final tmSec = tmState == 'running'
+                      ? (tmBaseRem - _localTimerTickOffset).clamp(0, 999999)
+                      : tmBaseRem;
+
+                  return Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: LumosTheme.softCard(color: LumosTheme.white),
+                    child: Column(
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Container(
+                                padding: const EdgeInsets.all(10),
+                                decoration: BoxDecoration(
+                                  color: LumosTheme.skySoft.withValues(alpha: 0.45),
+                                  borderRadius: BorderRadius.circular(14),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        Icon(Icons.timer_outlined, size: 16, color: LumosTheme.navy),
+                                        const SizedBox(width: 4),
+                                        Text('STOPWATCH', style: TextStyle(fontSize: 10, fontWeight: FontWeight.w800, color: LumosTheme.muted)),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 6),
+                                    Text(
+                                      swState == 'idle' ? '00:00' : _fmtSec(swSec),
+                                      style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800, color: LumosTheme.navy),
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Row(
+                                      children: [
+                                        if (swState == 'idle')
+                                          FilledButton.tonal(
+                                            onPressed: () {
+                                              _localSwTickOffset = 0;
+                                              widget.api.deskTimerAction('stopwatch/start');
+                                            },
+                                            child: const Text('Start'),
+                                          )
+                                        else ...[
+                                          IconButton.filledTonal(
+                                            visualDensity: VisualDensity.compact,
+                                            icon: Icon(swState == 'running' ? Icons.pause_rounded : Icons.play_arrow_rounded, size: 18),
+                                            onPressed: () {
+                                              _localSwTickOffset = 0;
+                                              widget.api.deskTimerAction(
+                                                swState == 'running' ? 'stopwatch/pause' : 'stopwatch/resume',
+                                              );
+                                            },
+                                          ),
+                                          const SizedBox(width: 6),
+                                          IconButton.outlined(
+                                            visualDensity: VisualDensity.compact,
+                                            icon: const Icon(Icons.refresh_rounded, size: 18),
+                                            onPressed: () {
+                                              _localSwTickOffset = 0;
+                                              widget.api.deskTimerAction('stopwatch/reset');
+                                            },
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Container(
+                                padding: const EdgeInsets.all(10),
+                                decoration: BoxDecoration(
+                                  color: (tmState == 'finished' ? LumosTheme.coralSoft : LumosTheme.yellowSoft)
+                                      .withValues(alpha: 0.55),
+                                  borderRadius: BorderRadius.circular(14),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        Icon(Icons.hourglass_bottom_rounded, size: 16, color: LumosTheme.navy),
+                                        const SizedBox(width: 4),
+                                        Text(
+                                          tmState == 'finished' ? "TIME'S UP!" : 'TIMER',
+                                          style: TextStyle(fontSize: 10, fontWeight: FontWeight.w800, color: LumosTheme.muted),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 6),
+                                    Text(
+                                      tmState == 'idle'
+                                          ? '00:00'
+                                          : (tmState == 'finished' ? '00:00' : _fmtSec(tmSec)),
+                                      style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800, color: LumosTheme.navy),
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Row(
+                                      children: [
+                                        if (tmState == 'idle' || tmState == 'finished')
+                                          FilledButton.tonal(
+                                            onPressed: () {
+                                              _localTimerTickOffset = 0;
+                                              _openTimerDialog();
+                                            },
+                                            child: const Text('Set Timer'),
+                                          )
+                                        else ...[
+                                          IconButton.filledTonal(
+                                            visualDensity: VisualDensity.compact,
+                                            icon: Icon(tmState == 'running' ? Icons.pause_rounded : Icons.play_arrow_rounded, size: 18),
+                                            onPressed: () {
+                                              _localTimerTickOffset = 0;
+                                              widget.api.deskTimerAction(
+                                                tmState == 'running' ? 'timer/pause' : 'timer/resume',
+                                              );
+                                            },
+                                          ),
+                                          const SizedBox(width: 6),
+                                          IconButton.outlined(
+                                            visualDensity: VisualDensity.compact,
+                                            icon: const Icon(Icons.close_rounded, size: 18),
+                                            onPressed: () {
+                                              _localTimerTickOffset = 0;
+                                              widget.api.deskTimerAction('timer/cancel');
+                                            },
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        if (tmState == 'running' || tmState == 'paused') ...[
+                          const SizedBox(height: 10),
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(6),
+                            child: LinearProgressIndicator(
+                              value: (tmSec / tmDur).clamp(0.0, 1.0),
+                              minHeight: 6,
+                              backgroundColor: LumosTheme.bg,
+                              valueColor: AlwaysStoppedAnimation<Color>(LumosTheme.navy),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  );
+                },
+              ),
+              const SizedBox(height: 14),
+
+              // Task Progress (Circular) + Next Reminder Row
               Row(
                 children: [
                   Expanded(
                     child: Container(
                       padding: const EdgeInsets.all(16),
                       decoration: LumosTheme.softCard(color: LumosTheme.mintSoft),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+                      child: Row(
                         children: [
-                          const Text(
-                            'TASKS',
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w700,
-                              color: LumosTheme.muted,
-                              letterSpacing: 0.6,
+                          SizedBox(
+                            width: 52,
+                            height: 52,
+                            child: Stack(
+                              alignment: Alignment.center,
+                              children: [
+                                CircularProgressIndicator(
+                                  value: tasks.isEmpty ? 0 : doneTasks / tasks.length,
+                                  strokeWidth: 6,
+                                  backgroundColor: LumosTheme.white,
+                                  valueColor: AlwaysStoppedAnimation<Color>(LumosTheme.navy),
+                                ),
+                                Text(
+                                  '$doneTasks/${tasks.length}',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w800,
+                                    color: LumosTheme.navy,
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
-                          const SizedBox(height: 6),
-                          Text(
-                            '$doneTasks of ${tasks.length} done',
-                            style: const TextStyle(
-                              fontSize: 16,
-                              fontWeight: FontWeight.w700,
-                              color: LumosTheme.navy,
-                            ),
-                          ),
-                          const SizedBox(height: 10),
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(6),
-                            child: LinearProgressIndicator(
-                              minHeight: 8,
-                              value: tasks.isEmpty ? 0 : doneTasks / tasks.length,
-                              backgroundColor: LumosTheme.white,
-                              valueColor: const AlwaysStoppedAnimation<Color>(LumosTheme.navy),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'TASKS',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                    color: LumosTheme.muted,
+                                    letterSpacing: 0.6,
+                                  ),
+                                ),
+                                SizedBox(height: 2),
+                                Text(
+                                  'Completed',
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w700,
+                                    color: LumosTheme.navy,
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
                         ],
@@ -299,7 +548,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          const Row(
+                          Row(
                             mainAxisAlignment: MainAxisAlignment.spaceBetween,
                             children: [
                               Text(
@@ -319,7 +568,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                             reminders.isNotEmpty ? reminders.first.title : 'All caught up',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 15,
                               fontWeight: FontWeight.w700,
                               color: LumosTheme.navy,
@@ -332,7 +581,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                                 : 'No upcoming items',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontSize: 12, color: LumosTheme.muted),
+                            style: TextStyle(fontSize: 12, color: LumosTheme.muted),
                           ),
                         ],
                       ),
@@ -352,7 +601,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        const Text(
+                        Text(
                           'Focus & Study',
                           style: TextStyle(
                             fontSize: 17,
@@ -374,7 +623,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                         mode == 'break' && sessionInfo['phase_remaining_seconds'] != null
                             ? _fmtSec(sessionInfo['phase_remaining_seconds'] as num?)
                             : _fmtSec(activeSession['focused_seconds'] as num?),
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 34,
                           fontWeight: FontWeight.w800,
                           color: LumosTheme.navy,
@@ -386,7 +635,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                             : (sessionInfo['focus_active'] == true
                                 ? 'Focus active • Good posture'
                                 : 'Paused: ${(sessionInfo['pause_reason'] ?? 'waiting').toString().replaceAll('_', ' ')}'),
-                        style: const TextStyle(fontSize: 13, color: LumosTheme.muted),
+                        style: TextStyle(fontSize: 13, color: LumosTheme.muted),
                       ),
                       const SizedBox(height: 12),
                       SizedBox(
@@ -398,8 +647,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
                             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
                           ),
                           onPressed: _busy ? null : widget.api.stopSession,
-                          icon: const Icon(Icons.stop_rounded),
-                          label: const Text('End Session'),
+                          icon: Icon(Icons.stop_rounded),
+                          label: Text('End Session'),
                         ),
                       ),
                     ] else ...[
@@ -415,8 +664,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
                               onPressed: _busy
                                   ? null
                                   : () => widget.api.startSession(sessionType: 'simple'),
-                              icon: const Icon(Icons.play_arrow_rounded),
-                              label: const Text('Quick Study'),
+                              icon: Icon(Icons.play_arrow_rounded),
+                              label: Text('Quick Study'),
                             ),
                           ),
                           const SizedBox(width: 10),
@@ -428,8 +677,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
                                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
                               ),
                               onPressed: _busy ? null : _showPomodoroSheet,
-                              icon: const Icon(Icons.timer_outlined),
-                              label: const Text('Pomodoro'),
+                              icon: Icon(Icons.timer_outlined),
+                              label: Text('Pomodoro'),
                             ),
                           ),
                         ],
@@ -470,7 +719,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text(
+            Text(
               'Pomodoro Session',
               style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: LumosTheme.navy),
             ),
@@ -529,7 +778,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     cyclesBeforeLongBreak: int.tryParse(_cyclesCtrl.text) ?? 4,
                   );
                 },
-                child: const Text('Start Pomodoro'),
+                child: Text('Start Pomodoro'),
               ),
             ),
           ],

@@ -12,12 +12,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.routes import (
     analytics,
     camera,
+    desk_timer,
     devices,
     display,
     health,
     productivity,
     profile,
     sessions,
+    voice,
 )
 from app.api.websocket import routes as ws_routes
 from app.core.config import get_settings
@@ -29,7 +31,10 @@ from app.database.repositories.repositories import (
     recover_interrupted_sessions,
 )
 from app.database.session import SessionLocal, init_db
+from app.mcp.server import get_mcp_app, mcp_server
 from app.services.vision.pipeline import vision_pipeline
+from app.voice.stt_service import stt_service
+from app.voice.tts_service import tts_service
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +43,7 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     settings = get_settings()
     setup_logging(settings.log_level)
+    settings.validate_voice_config()
     init_db()
 
     with SessionLocal() as db:
@@ -62,10 +68,13 @@ async def lifespan(app: FastAPI):
     )
     loop = asyncio.get_running_loop()
     vision_pipeline.start(loop, inference_device=selected_device)
-    try:
-        yield
-    finally:
-        vision_pipeline.stop()
+    async with mcp_server.session_manager.run():
+        try:
+            yield
+        finally:
+            vision_pipeline.stop()
+            await stt_service.close()
+            await tts_service.close()
 
 
 def create_app() -> FastAPI:
@@ -91,7 +100,11 @@ def create_app() -> FastAPI:
     app.include_router(analytics.router)
     app.include_router(productivity.router)
     app.include_router(display.router)
+    app.include_router(display.swipe_router)
+    app.include_router(desk_timer.router)
+    app.include_router(voice.router)
     app.include_router(ws_routes.router)
+    app.mount("/mcp", get_mcp_app())
 
     return app
 

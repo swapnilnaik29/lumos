@@ -31,7 +31,7 @@ class RemindersScreen extends StatelessWidget {
             children: [
               Text(
                 existing == null ? 'New Reminder' : 'Edit Reminder',
-                style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: LumosTheme.navy),
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: LumosTheme.navy),
               ),
               const SizedBox(height: 14),
               TextField(
@@ -64,7 +64,7 @@ class RemindersScreen extends StatelessWidget {
                           });
                         }
                       },
-                      icon: const Icon(Icons.calendar_today_outlined, size: 16),
+                      icon: Icon(Icons.calendar_today_outlined, size: 16),
                       label: Text('${pickedDate.day}/${pickedDate.month}/${pickedDate.year}'),
                     ),
                   ),
@@ -82,7 +82,7 @@ class RemindersScreen extends StatelessWidget {
                           });
                         }
                       },
-                      icon: const Icon(Icons.access_time, size: 16),
+                      icon: Icon(Icons.access_time, size: 16),
                       label: Text(
                         '${pickedDate.hour.toString().padLeft(2, '0')}:${pickedDate.minute.toString().padLeft(2, '0')}',
                       ),
@@ -131,14 +131,14 @@ class RemindersScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    const pastels = [LumosTheme.lavenderSoft, LumosTheme.peachSoft, LumosTheme.skySoft];
+    final pastels = [LumosTheme.lavenderSoft, LumosTheme.peachSoft, LumosTheme.skySoft];
 
     return Scaffold(
-      backgroundColor: LumosTheme.bg,
+      backgroundColor: Colors.transparent,
       floatingActionButton: FloatingActionButton.extended(
         onPressed: () => _openEditor(context),
-        icon: const Icon(Icons.add),
-        label: const Text('Reminder'),
+        icon: Icon(Icons.add),
+        label: Text('Reminder'),
       ),
       body: AnimatedBuilder(
         animation: api,
@@ -149,7 +149,7 @@ class RemindersScreen extends StatelessWidget {
               .toList();
 
           if (reminders.isEmpty) {
-            return const Center(
+            return Center(
               child: Text(
                 'No reminders yet.\nTap + Reminder to schedule one.',
                 textAlign: TextAlign.center,
@@ -186,17 +186,17 @@ class RemindersScreen extends StatelessWidget {
                   ),
                   subtitle: Text(
                     '${_fmtDate(r.remindAt)}  •  ${r.completed ? 'Completed' : 'Upcoming'}',
-                    style: const TextStyle(color: LumosTheme.muted, fontSize: 12),
+                    style: TextStyle(color: LumosTheme.muted, fontSize: 12),
                   ),
                   trailing: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       IconButton(
-                        icon: const Icon(Icons.edit_outlined, size: 20, color: LumosTheme.navy),
+                        icon: Icon(Icons.edit_outlined, size: 20, color: LumosTheme.navy),
                         onPressed: () => _openEditor(context, existing: r),
                       ),
                       IconButton(
-                        icon: const Icon(Icons.delete_outline, size: 20, color: LumosTheme.navy),
+                        icon: Icon(Icons.delete_outline, size: 20, color: LumosTheme.navy),
                         onPressed: () => api.deleteReminder(r.id),
                       ),
                     ],

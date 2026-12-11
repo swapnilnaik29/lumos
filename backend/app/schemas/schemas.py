@@ -25,6 +25,7 @@ class UserProfileOut(BaseModel):
     id: int
     name: str
     normal_posture_enabled: bool
+    ui_theme: Literal["pastel", "winter", "sunset", "forest", "racetrack", "hogwarts"] = "pastel"
     effective_posture_enabled: bool = True
     mode_override_note: str | None = None
     updated_at: datetime
@@ -33,6 +34,7 @@ class UserProfileOut(BaseModel):
 class UserProfileUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
     normal_posture_enabled: bool | None = None
+    ui_theme: Literal["pastel", "winter", "sunset", "forest", "racetrack", "hogwarts"] | None = None
 
 
 class DeviceStatusOut(BaseModel):
@@ -268,6 +270,7 @@ class DisplayStateSnapshot(BaseModel):
     timestamp: datetime
     registered: bool
     user_name: str
+    ui_theme: str = "pastel"
     mode: Literal["normal", "study", "break"]
     normal_posture_enabled: bool
     effective_posture_enabled: bool

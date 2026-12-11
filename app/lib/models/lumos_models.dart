@@ -2,6 +2,7 @@ class UserProfile {
   final int id;
   final String name;
   final bool normalPostureEnabled;
+  final String uiTheme;
   final bool effectivePostureEnabled;
   final String? modeOverrideNote;
 
@@ -9,6 +10,7 @@ class UserProfile {
     required this.id,
     required this.name,
     required this.normalPostureEnabled,
+    this.uiTheme = 'pastel',
     required this.effectivePostureEnabled,
     this.modeOverrideNote,
   });
@@ -18,6 +20,7 @@ class UserProfile {
       id: json['id'] as int,
       name: json['name'] as String? ?? 'Student',
       normalPostureEnabled: json['normal_posture_enabled'] as bool? ?? true,
+      uiTheme: json['ui_theme'] as String? ?? 'pastel',
       effectivePostureEnabled:
           json['effective_posture_enabled'] as bool? ?? true,
       modeOverrideNote: json['mode_override_note'] as String?,
@@ -66,6 +69,7 @@ class TaskItem {
   final String? description;
   final bool completed;
   final String priority;
+  final String? dueAt;
 
   TaskItem({
     required this.id,
@@ -73,6 +77,7 @@ class TaskItem {
     this.description,
     required this.completed,
     required this.priority,
+    this.dueAt,
   });
 
   factory TaskItem.fromJson(Map<String, dynamic> json) {
@@ -82,6 +87,7 @@ class TaskItem {
       description: json['description'] as String?,
       completed: json['completed'] as bool? ?? false,
       priority: json['priority'] as String? ?? 'medium',
+      dueAt: json['due_at'] as String?,
     );
   }
 }

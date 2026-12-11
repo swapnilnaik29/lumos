@@ -18,12 +18,12 @@ from dataclasses import dataclass
 
 @dataclass
 class GestureEvent:
-    name: str  # swipe_left | swipe_right | swipe_up | swipe_down | posture_toggle | heart | hand_phone | namaste | nice_sign
+    name: str  # swipe_left | swipe_right | swipe_up | swipe_down | posture_toggle | heart | hand_phone | nice_sign
     timestamp_monotonic: float
 
 
 class GestureDetector:
-    """Detects zone-crossing open-palm swipes, fist, heart, and hand-phone gestures."""
+    """Detects zone-crossing open-palm swipes, fist, heart, hand-phone, and nice-sign gestures."""
 
     WRIST = 0
     THUMB_IP = 3
@@ -45,9 +45,9 @@ class GestureDetector:
         palm_arm_seconds: float = 0.5,
         swipe_min_delta: float = 0.09,
         swipe_cooldown_seconds: float = 1.0,
-        posture_dwell_seconds: float = 0.5,
+        posture_dwell_seconds: float = 0.25,
         posture_cooldown_seconds: float = 0.5,
-        gesture_dwell_seconds: float = 0.5,
+        gesture_dwell_seconds: float = 0.15,
         gesture_cooldown_seconds: float = 0.5,
     ) -> None:
         self.palm_arm_seconds = palm_arm_seconds
@@ -78,11 +78,6 @@ class GestureDetector:
         self._phone_started_mono: float | None = None
         self._phone_triggered_for_hold: bool = False
         self._last_phone_mono: float = 0.0
-
-        # Namaste (two-hand) state
-        self._namaste_started_mono: float | None = None
-        self._namaste_last_seen_mono: float | None = None
-        self._last_namaste_mono: float = 0.0
 
         # Nice / OK sign 👌 state
         self._nice_started_mono: float | None = None
@@ -159,54 +154,10 @@ class GestureDetector:
             and idx_mid_y < th_mid_y - 0.02
         )
 
-    def _is_two_hand_namaste(self, h1, h2) -> bool:
-        """Detect Namaste (🙏): two upright palms pressed together."""
-        if len(h1) < 21 or len(h2) < 21:
-            return False
-        wrist_dist = self._dist(h1[self.WRIST], h2[self.WRIST])
-        palm_dist = self._dist(h1[self.MIDDLE_MCP], h2[self.MIDDLE_MCP])
-        mid_dist = self._dist(h1[self.MIDDLE_TIP], h2[self.MIDDLE_TIP])
-        upright_1 = h1[self.MIDDLE_TIP].y < h1[self.WRIST].y - 0.03
-        upright_2 = h2[self.MIDDLE_TIP].y < h2[self.WRIST].y - 0.03
-        return (
-            wrist_dist <= 0.24
-            and palm_dist <= 0.22
-            and mid_dist <= 0.24
-            and upright_1
-            and upright_2
-        )
-
     def update_hands(self, hands_list: list | None, now_mono: float | None = None) -> GestureEvent | None:
-        """Evaluate 2-hand gestures (namaste, heart) first, then single-hand gestures."""
+        """Evaluate 2-hand heart gesture first, then fall back to single-hand gestures."""
         now = now_mono if now_mono is not None else time.monotonic()
         if hands_list and len(hands_list) >= 2:
-            if self._is_two_hand_namaste(hands_list[0], hands_list[1]):
-                self._reset_palm()
-                self._fist_started_mono = None
-                self._phone_started_mono = None
-                self._nice_started_mono = None
-                self._heart_started_mono = None
-                self._namaste_last_seen_mono = now
-                if self._namaste_started_mono is None:
-                    self._namaste_started_mono = now
-                    return None
-                if (
-                    (now - self._namaste_started_mono) >= 0.3
-                    and (now - self._last_namaste_mono) >= self.gesture_cooldown_seconds
-                ):
-                    self._last_namaste_mono = now
-                    self._namaste_started_mono = None
-                    self._namaste_last_seen_mono = None
-                    return GestureEvent(name="namaste", timestamp_monotonic=now)
-                return None
-
-            if (
-                self._namaste_last_seen_mono is not None
-                and (now - self._namaste_last_seen_mono) > 0.25
-            ):
-                self._namaste_started_mono = None
-                self._namaste_last_seen_mono = None
-
             if self._is_two_hand_heart(hands_list[0], hands_list[1]):
                 self._reset_palm()
                 self._fist_started_mono = None
@@ -216,20 +167,13 @@ class GestureDetector:
                     self._heart_started_mono = now
                     return None
                 if (
-                    (now - self._heart_started_mono) >= 0.25
+                    (now - self._heart_started_mono) >= 0.12
                     and (now - self._last_heart_mono) >= self.gesture_cooldown_seconds
                 ):
                     self._last_heart_mono = now
                     self._heart_started_mono = None
                     return GestureEvent(name="heart", timestamp_monotonic=now)
                 return None
-        else:
-            if (
-                self._namaste_last_seen_mono is not None
-                and (now - self._namaste_last_seen_mono) > 0.25
-            ):
-                self._namaste_started_mono = None
-                self._namaste_last_seen_mono = None
 
         self._heart_started_mono = None
         first_hand = hands_list[0] if hands_list else None

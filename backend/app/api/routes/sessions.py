@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
-from app.models.models import StudySession
+from app.models.models import AttentionEvent, PostureEvent, PresenceInterval, StudySession
 from app.schemas.schemas import (
     CurrentSessionStateOut,
     SessionStartIn,
@@ -76,3 +76,38 @@ def get_session_history(
         .all()
     )
     return [StudySessionOut.model_validate(s) for s in sessions]
+
+
+@router.delete("/{session_id}")
+async def delete_session(
+    session_id: int,
+    db: Session = Depends(get_db),
+) -> dict:
+    sess = db.get(StudySession, session_id)
+    if sess is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    if sess.status == "active":
+        raise HTTPException(status_code=409, detail="Cannot delete an active session; stop it first")
+    db.delete(sess)
+    db.commit()
+    snap = build_display_state_snapshot(db)
+    await ws_manager.broadcast("state_snapshot", snap, channels=["display", "app"])
+    return {"deleted": True, "id": session_id}
+
+
+@router.delete("")
+async def clear_session_history(
+    db: Session = Depends(get_db),
+) -> dict:
+    inactive = db.query(StudySession).filter(StudySession.status != "active").all()
+    count = len(inactive)
+    for sess in inactive:
+        db.delete(sess)
+    # Also clear historical posture/attention/presence intervals not tied to an active session
+    db.query(PostureEvent).filter(PostureEvent.session_id.is_(None)).delete(synchronize_session=False)
+    db.query(AttentionEvent).filter(AttentionEvent.session_id.is_(None)).delete(synchronize_session=False)
+    db.query(PresenceInterval).filter(PresenceInterval.session_id.is_(None)).delete(synchronize_session=False)
+    db.commit()
+    snap = build_display_state_snapshot(db)
+    await ws_manager.broadcast("state_snapshot", snap, channels=["display", "app"])
+    return {"cleared": True, "deleted_sessions": count}

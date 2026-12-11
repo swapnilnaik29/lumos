@@ -25,6 +25,7 @@ from app.schemas.schemas import (
 )
 from app.services.analytics.service import compute_analytics_summary
 from app.services.camera.ingestion import camera_ingestion
+from app.services.desk_timer import desk_timer_service
 from app.services.sessions.engine import session_engine
 from app.services.synchronization.ws_manager import ws_manager
 
@@ -76,6 +77,7 @@ def build_display_state_snapshot(db: Session) -> dict:
         timestamp=datetime.now(timezone.utc),
         registered=bool(device.registered),
         user_name=profile.name,
+        ui_theme=getattr(profile, "ui_theme", "pastel") or "pastel",
         mode=mode,
         normal_posture_enabled=bool(profile.normal_posture_enabled),
         effective_posture_enabled=eff_posture,
@@ -84,7 +86,7 @@ def build_display_state_snapshot(db: Session) -> dict:
         vision=vision_out,
         session=session_out,
         weather=WeatherOut.model_validate(weather) if weather else None,
-        tasks=[TaskOut.model_validate(t) for t in list_tasks(db, limit=25)],
+        tasks=[TaskOut.model_validate(t) for t in list_tasks(db, limit=25) if not t.completed],
         alarms=[AlarmOut.model_validate(a) for a in list_alarms(db, limit=25)],
         reminders=[ReminderOut.model_validate(r) for r in list_reminders(db, limit=25)],
         analytics_today={
@@ -96,4 +98,6 @@ def build_display_state_snapshot(db: Session) -> dict:
         camera_connected=camera_ingestion.is_connected(),
         camera_fps=camera_ingestion.get_fps(),
     )
-    return snapshot.model_dump(mode="json")
+    data = snapshot.model_dump(mode="json")
+    data["desk_timer"] = desk_timer_service.to_dict()
+    return data

@@ -32,6 +32,7 @@ class UserProfile(Base):
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(120), nullable=False, default="Student")
     normal_posture_enabled = Column(Boolean, nullable=False, default=True)
+    ui_theme = Column(String(32), nullable=False, default="pastel")
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
 
