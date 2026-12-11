@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 import socket
 import subprocess
 import sys
+import urllib.request
 from dataclasses import dataclass
 from dotenv import load_dotenv
 
@@ -14,7 +16,6 @@ load_dotenv()
 
 def _detect_wifi_ip() -> str:
     """Detect the active Wi-Fi IPv4 address of the device running pygame_app."""
-    # 1. Linux / Raspberry Pi: prefer wlan0 explicitly
     if sys.platform.startswith("linux"):
         try:
             out = subprocess.check_output(
@@ -28,7 +29,6 @@ def _detect_wifi_ip() -> str:
         except Exception:
             pass
 
-    # 2. Cross-platform active outbound interface (Wi-Fi on laptop / Pi)
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.settimeout(1.0)
@@ -42,13 +42,56 @@ def _detect_wifi_ip() -> str:
     return "127.0.0.1"
 
 
-_DEFAULT_HOST_IP = _detect_wifi_ip()
+def _is_lumos_backend(ip: str, port: int = 8000, timeout: float = 0.35) -> bool:
+    """Check if a host is running the LUMOS FastAPI backend on port 8000."""
+    try:
+        with socket.create_connection((ip, port), timeout=timeout):
+            pass
+        req = urllib.request.Request(f"http://{ip}:{port}/api/health", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout + 0.25) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _discover_backend_ip(port: int = 8000) -> str:
+    """Find the LUMOS backend IP on the local device or shared Wi-Fi /24 subnet."""
+    local_ip = _detect_wifi_ip()
+
+    # 1. Fast check: backend running on this same device (e.g. laptop)
+    if local_ip != "127.0.0.1" and _is_lumos_backend(local_ip, port=port, timeout=0.2):
+        return local_ip
+    if _is_lumos_backend("127.0.0.1", port=port, timeout=0.15):
+        return "127.0.0.1"
+
+    # 2. Scan the shared Wi-Fi /24 subnet (e.g. Raspberry Pi finding laptop backend)
+    parts = local_ip.split(".")
+    if len(parts) == 4 and local_ip != "127.0.0.1":
+        prefix = f"{parts[0]}.{parts[1]}.{parts[2]}"
+        candidates = [f"{prefix}.{i}" for i in range(1, 255) if f"{prefix}.{i}" != local_ip]
+        with ThreadPoolExecutor(max_workers=64) as pool:
+            futures = {pool.submit(_is_lumos_backend, ip, port, 0.3): ip for ip in candidates}
+            for fut in as_completed(futures):
+                try:
+                    if fut.result():
+                        return futures[fut]
+                except Exception:
+                    pass
+
+    return local_ip
+
+
+_DEFAULT_BACKEND_IP = (
+    _discover_backend_ip()
+    if not (os.getenv("LUMOS_BACKEND_URL") and os.getenv("LUMOS_WS_URL"))
+    else "127.0.0.1"
+)
 
 
 @dataclass
 class DisplayConfig:
-    backend_url: str = os.getenv("LUMOS_BACKEND_URL", f"http://{_DEFAULT_HOST_IP}:8000").rstrip("/")
-    ws_url: str = os.getenv("LUMOS_WS_URL", f"ws://{_DEFAULT_HOST_IP}:8000/ws/display")
+    backend_url: str = os.getenv("LUMOS_BACKEND_URL", f"http://{_DEFAULT_BACKEND_IP}:8000").rstrip("/")
+    ws_url: str = os.getenv("LUMOS_WS_URL", f"ws://{_DEFAULT_BACKEND_IP}:8000/ws/display")
     device_id: str = os.getenv("LUMOS_DEVICE_ID", "lumos-display-01")
     device_name: str = os.getenv("LUMOS_DEVICE_NAME", "LUMOS Desk Display")
     width: int = int(os.getenv("LUMOS_DISPLAY_WIDTH", "480"))
