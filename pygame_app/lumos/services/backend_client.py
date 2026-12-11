@@ -17,7 +17,7 @@ import requests
 import websockets
 from PIL import Image
 
-from lumos.config.settings import DisplayConfig
+from lumos.config.settings import DisplayConfig, discover_backend_ip
 
 logger = logging.getLogger("lumos.display.net")
 
@@ -254,5 +254,15 @@ class BackendClient:
             except Exception as exc:
                 with self._lock:
                     self._connected = False
-                logger.debug("WebSocket disconnected (%s); retrying in 2s", exc)
+                logger.warning("WebSocket disconnected from %s (%s); retrying...", self.config.ws_url, exc)
+                if self.config.auto_discover and not self._stop_event.is_set():
+                    found_ip = await asyncio.to_thread(discover_backend_ip)
+                    if found_ip:
+                        new_http = f"http://{found_ip}:8000"
+                        new_ws = f"ws://{found_ip}:8000/ws/display"
+                        if new_http != self.config.backend_url:
+                            self.config.backend_url = new_http
+                            self.config.ws_url = new_ws
+                            logger.info("Discovered LUMOS backend at %s", new_http)
+                            await asyncio.to_thread(self._fetch_initial_snapshot)
                 await asyncio.sleep(2.0)

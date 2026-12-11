@@ -13,7 +13,6 @@
 
 #include "esp_camera.h"
 #include <WiFi.h>
-#include <HTTPClient.h>
 
 // ============================================================================
 // USER CONFIGURATION — UPDATE THESE BEFORE FLASHING
@@ -21,8 +20,8 @@
 const char* WIFI_SSID     = "YOUR_WIFI_SSID";
 const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
 
-// Your laptop/server LAN IP shown by start_all_final.bat
-const char* BACKEND_HOST  = "192.168.1.100";
+// LUMOS Backend IP & Port (http://10.183.224.94:8000)
+const char* BACKEND_HOST  = "10.183.224.94";
 const uint16_t BACKEND_PORT = 8000;
 const char* DEVICE_ID     = "esp32-cam-01";
 
@@ -226,11 +225,12 @@ void loop() {
   }
 
   frameSequence++;
-  bool ok = sendFrameMultipart(fb->buf, fb->len, frameSequence);
+  size_t fbLen = fb->len;
+  bool ok = sendFrameMultipart(fb->buf, fbLen, frameSequence);
   esp_camera_fb_return(fb);
 
   if (ok && (frameSequence % 50 == 0)) {
     Serial.printf("[LUMOS] Streamed frame #%lu (%u bytes)\n",
-                  (unsigned long)frameSequence, (unsigned int)fb->len);
+                  (unsigned long)frameSequence, (unsigned int)fbLen);
   }
 }
