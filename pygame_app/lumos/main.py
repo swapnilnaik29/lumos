@@ -26,6 +26,7 @@ from lumos.screens.screens import (
     render_alarms_screen,
     render_analytics_screen,
     render_bottom_nav,
+    render_desk_timer_override_screen,
     render_home_screen,
     render_pairing_screen,
     render_posture_dot,
@@ -225,6 +226,14 @@ def main() -> None:
                 else:
                     mode = (snapshot or {}).get("mode", "normal")
                     active_sess = ((snapshot or {}).get("session") or {}).get("active_session")
+                    dt = (snapshot or {}).get("desk_timer") or {}
+                    sw_state = (dt.get("stopwatch") or {}).get("state", "idle")
+                    tm_state = (dt.get("timer") or {}).get("state", "idle")
+                    desk_timer_active = sw_state in ("running", "paused") or tm_state in (
+                        "running",
+                        "paused",
+                        "finished",
+                    )
                     if mode in ("study", "break") and active_sess is not None:
                         render_study_override_screen(canvas, fonts, snapshot, connected)
                         render_posture_dot(canvas, snapshot, connected)
@@ -232,6 +241,9 @@ def main() -> None:
                         anims.render_overlays(
                             canvas, fonts, False, None, not connected, study_pause_detail=pause_detail
                         )
+                    elif desk_timer_active:
+                        render_desk_timer_override_screen(canvas, fonts, snapshot, connected)
+                        render_posture_dot(canvas, snapshot, connected)
                     else:
                         is_anim, prog, direction = navigator.transition_progress()
                         scr = navigator.current

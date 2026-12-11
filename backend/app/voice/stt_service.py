@@ -8,6 +8,7 @@ import wave
 from typing import Any
 
 import httpx
+import numpy as np
 
 from app.core.config import get_settings
 
@@ -25,6 +26,56 @@ def pcm16_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 16000, channels: int
         wf.setframerate(sample_rate)
         wf.writeframes(pcm_bytes)
     return buf.getvalue()
+
+
+def filter_background_noise_wav(wav_bytes: bytes) -> tuple[bytes, bool]:
+    """Remove DC rumble & attenuate quiet background noise in 16-bit PCM WAV.
+
+    Returns (cleaned_wav_bytes, has_loud_speech). If no reasonably loud speech
+    is present, returns (wav_bytes, False) so we skip STT cleanly.
+    """
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            n_channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            framerate = wf.getframerate()
+            frames = wf.readframes(wf.getnframes())
+        if sampwidth != 2 or not frames:
+            return wav_bytes, True
+
+        samples = np.frombuffer(frames, dtype=np.int16).astype(np.float32)
+        if samples.size < int(framerate * 0.15):
+            return wav_bytes, False
+
+        # 1. Remove DC offset
+        samples = samples - np.mean(samples)
+
+        # 2. Check if main speaker is reasonably loud (reject faint background noise)
+        peak = float(np.max(np.abs(samples)))
+        top_rms = float(np.sqrt(np.mean(np.square(np.sort(np.abs(samples))[-max(1, samples.size // 10) :]))))
+        if peak < 1800.0 or top_rms < 650.0:
+            return wav_bytes, False
+
+        # 3. Frame-wise soft noise gate (20ms windows) to suppress background hum between words
+        win = max(1, int(framerate * 0.02) * n_channels)
+        pad = (-samples.size) % win
+        padded = np.pad(samples, (0, pad)) if pad else samples
+        blocks = padded.reshape(-1, win)
+        block_rms = np.sqrt(np.mean(np.square(blocks), axis=1))
+        noise_thresh = max(320.0, top_rms * 0.18)
+        gains = np.where(block_rms >= noise_thresh, 1.0, 0.12)[:, None]
+        cleaned = (blocks * gains).reshape(-1)[: samples.size]
+        cleaned_i16 = np.clip(cleaned, -32767.0, 32767.0).astype(np.int16)
+
+        out = io.BytesIO()
+        with wave.open(out, "wb") as wf:
+            wf.setnchannels(n_channels)
+            wf.setsampwidth(2)
+            wf.setframerate(framerate)
+            wf.writeframes(cleaned_i16.tobytes())
+        return out.getvalue(), True
+    except Exception:
+        return wav_bytes, True
 
 
 class SarvamSTTService:
@@ -60,6 +111,11 @@ class SarvamSTTService:
         if is_raw_pcm:
             filename = "utterance.wav"
             content_type = "audio/wav"
+
+        if filename.lower().endswith(".wav") or content_type == "audio/wav":
+            payload_bytes, has_loud_speech = filter_background_noise_wav(payload_bytes)
+            if not has_loud_speech:
+                return {"transcript": "", "language_code": None, "empty": True}
 
         headers = {"api-subscription-key": settings.sarvam_api_key}
         data = {

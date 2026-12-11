@@ -136,7 +136,7 @@ class AlarmPlayerService extends ChangeNotifier {
     } catch (_) {}
 
     _timerAutoReturn?.cancel();
-    _timerAutoReturn = Timer(const Duration(milliseconds: 2200), () {
+    _timerAutoReturn = Timer(const Duration(milliseconds: 3000), () {
       if (!_disposed && _timerBeepActive) {
         stopTimerBeep();
       }

@@ -9,6 +9,102 @@ class AlarmsScreen extends StatelessWidget {
 
   const AlarmsScreen({super.key, required this.api});
 
+  Future<void> _openTimerDialog(BuildContext context) async {
+    final minCtrl = TextEditingController(text: '5');
+    final mins = await showDialog<int>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Start Timer'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Wrap(
+              spacing: 8,
+              children: [1, 5, 10, 15, 25].map((m) {
+                return ActionChip(
+                  label: Text('${m}m'),
+                  onPressed: () => Navigator.pop(ctx, m),
+                );
+              }).toList(),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: minCtrl,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(labelText: 'Custom minutes'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, int.tryParse(minCtrl.text.trim()) ?? 5),
+            child: const Text('Start'),
+          ),
+        ],
+      ),
+    );
+    if (mins != null && mins > 0) {
+      await api.deskTimerAction(
+        'timer/start',
+        body: {'duration_seconds': mins * 60, 'label': '${mins}m Timer'},
+      );
+    }
+  }
+
+  Widget _buildStopwatchTimerRow(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 14),
+      child: Row(
+        children: [
+          Expanded(
+            child: InkWell(
+              borderRadius: BorderRadius.circular(18),
+              onTap: () => api.deskTimerAction('stopwatch/start'),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+                decoration: LumosTheme.softCard(color: LumosTheme.skySoft),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(Icons.timer_outlined, size: 20, color: LumosTheme.navy),
+                    const SizedBox(width: 8),
+                    Text(
+                      'Stopwatch',
+                      style: TextStyle(fontWeight: FontWeight.w700, color: LumosTheme.navy),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: InkWell(
+              borderRadius: BorderRadius.circular(18),
+              onTap: () => _openTimerDialog(context),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+                decoration: LumosTheme.softCard(color: LumosTheme.lavenderSoft),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(Icons.hourglass_bottom_rounded, size: 20, color: LumosTheme.navy),
+                    const SizedBox(width: 8),
+                    Text(
+                      'Timer',
+                      style: TextStyle(fontWeight: FontWeight.w700, color: LumosTheme.navy),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _openEditor(BuildContext context, {AlarmItem? existing}) async {
     final labelCtrl = TextEditingController(text: existing?.label ?? 'Morning Focus');
     TimeOfDay selectedTime = const TimeOfDay(hour: 7, minute: 30);
@@ -116,12 +212,19 @@ class AlarmsScreen extends StatelessWidget {
               .toList();
 
           if (alarms.isEmpty) {
-            return Center(
-              child: Text(
-                'No alarms yet.\nTap + Alarm to schedule one.',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: LumosTheme.muted, fontSize: 15),
-              ),
+            return ListView(
+              padding: const EdgeInsets.fromLTRB(18, 10, 18, 90),
+              children: [
+                _buildStopwatchTimerRow(context),
+                const SizedBox(height: 48),
+                Center(
+                  child: Text(
+                    'No alarms yet.\nTap + Alarm to schedule one.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: LumosTheme.muted, fontSize: 15),
+                  ),
+                ),
+              ],
             );
           }
 
@@ -132,6 +235,7 @@ class AlarmsScreen extends StatelessWidget {
           return ListView(
             padding: const EdgeInsets.fromLTRB(18, 10, 18, 90),
             children: [
+              _buildStopwatchTimerRow(context),
               // Highlighted Next Alarm Card
               Container(
                 padding: const EdgeInsets.all(20),

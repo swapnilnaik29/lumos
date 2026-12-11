@@ -36,8 +36,11 @@ class RemindersScreen extends StatelessWidget {
               const SizedBox(height: 14),
               TextField(
                 controller: titleCtrl,
+                maxLength: 1000,
+                maxLines: 3,
+                minLines: 1,
                 decoration: InputDecoration(
-                  labelText: 'Reminder title',
+                  labelText: 'Reminder text',
                   filled: true,
                   fillColor: LumosTheme.white,
                   border: OutlineInputBorder(
@@ -178,6 +181,8 @@ class RemindersScreen extends StatelessWidget {
                   ),
                   title: Text(
                     r.title,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontWeight: FontWeight.w700,
                       color: r.completed ? LumosTheme.muted : LumosTheme.navy,

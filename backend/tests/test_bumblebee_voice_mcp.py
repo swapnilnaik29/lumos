@@ -57,7 +57,7 @@ from app.mcp.tool_registry import (
     update_reminder,
     update_todo,
 )
-from app.voice.stt_service import pcm16_to_wav_bytes
+from app.voice.stt_service import filter_background_noise_wav, pcm16_to_wav_bytes
 from app.voice.voice_session import VoiceSessionManager, VoiceState
 
 
@@ -263,3 +263,33 @@ def test_voice_rest_endpoints():
 
         s_bad = client.post("/swipe", json={"value": 9})
         assert s_bad.status_code == 400
+
+        # Cached posture/attention voice cues (synthesized once, then served from cache)
+        mock_synth = AsyncMock(
+            return_value={"audio_base64": base64.b64encode(b"RIFFtest").decode("ascii")}
+        )
+        with patch("app.api.routes.voice.tts_service.synthesize", new=mock_synth):
+            c1 = client.get("/api/v1/voice/cues?name=Swapnil")
+            assert c1.status_code == 200
+            cues1 = c1.json()["cues"]
+            assert "attention_lost" in cues1 and "posture_slouch" in cues1
+            first_calls = mock_synth.await_count
+
+            c2 = client.get("/api/v1/voice/cues?name=Swapnil")
+            assert c2.status_code == 200
+            assert mock_synth.await_count == first_calls  # 0 extra TTS calls on cache hit
+
+
+def test_stt_noise_gate_rejects_faint_noise_and_keeps_loud_speech():
+    import struct
+
+    # Faint background noise (amplitude ~100) -> rejected
+    faint_pcm = struct.pack("<" + "h" * 4000, *([100, -100] * 2000))
+    _, ok_faint = filter_background_noise_wav(pcm16_to_wav_bytes(faint_pcm))
+    assert ok_faint is False
+
+    # Reasonably loud main speaker (amplitude ~6000) -> accepted & cleaned
+    loud_pcm = struct.pack("<" + "h" * 4000, *([6000, -6000] * 2000))
+    cleaned, ok_loud = filter_background_noise_wav(pcm16_to_wav_bytes(loud_pcm))
+    assert ok_loud is True
+    assert len(cleaned) > 44

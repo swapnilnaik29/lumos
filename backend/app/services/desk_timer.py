@@ -45,7 +45,7 @@ class DeskTimerService:
                 self._tm_finished_at = now
             return rem
         if self._tm_state == "finished" and self._tm_finished_at is not None:
-            if (now - self._tm_finished_at).total_seconds() >= 4.0:
+            if (now - self._tm_finished_at).total_seconds() >= 3.2:
                 self._tm_state = "idle"
                 self._tm_label = "Timer"
                 self._tm_duration = 0.0

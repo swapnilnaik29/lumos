@@ -193,6 +193,54 @@ def render_study_override_screen(
     surface.blit(st_surf, (status_bar.centerx - st_surf.get_width() // 2, status_bar.centery - st_surf.get_height() // 2))
 
 
+def render_desk_timer_override_screen(
+    surface: pygame.Surface,
+    fonts: Fonts,
+    snapshot: dict[str, Any] | None,
+    connected: bool,
+) -> None:
+    """Full-screen Stopwatch / Countdown Timer UI when active."""
+    t = get_theme()
+    dt = (snapshot or {}).get("desk_timer") or {}
+    sw = dt.get("stopwatch") or {}
+    tm = dt.get("timer") or {}
+    tm_active = tm.get("state") in ("running", "paused", "finished")
+
+    if tm_active:
+        lbl = str(tm.get("label") or "TIMER").upper()[:20]
+        state_str = "TIME'S UP!" if tm.get("state") == "finished" else str(tm.get("state") or "").upper()
+        val_str = "00:00" if tm.get("state") == "finished" else format_seconds(tm.get("remaining_seconds", 0))
+        dur = max(1.0, float(tm.get("duration_seconds") or 1.0))
+        rem = max(0.0, float(tm.get("remaining_seconds") or 0.0))
+        prog = min(1.0, rem / dur)
+        card_col = t.coral_soft if tm.get("state") == "finished" else t.yellow_soft
+        badge_col = t.coral if tm.get("state") == "finished" else t.white
+    else:
+        lbl = "STOPWATCH"
+        state_str = str(sw.get("state") or "").upper()
+        val_str = format_seconds(sw.get("elapsed_seconds", 0))
+        prog = 0.0
+        card_col = t.sky_soft
+        badge_col = t.white
+
+    draw_pill(surface, fonts, 16, 14, f"{lbl}  •  {state_str}", badge_col, t.navy, radius=12)
+    draw_pill(surface, fonts, 396, 14, datetime.now().strftime("%H:%M"), t.white, t.navy, radius=12)
+
+    main_card = pygame.Rect(16, 56, 448, 224)
+    draw_soft_card(surface, main_card, color=card_col, radius=24)
+
+    v_surf = fonts.clock_xxl.render(val_str, True, t.navy)
+    surface.blit(v_surf, (main_card.centerx - v_surf.get_width() // 2, main_card.centery - v_surf.get_height() // 2 - 12))
+
+    if tm_active and tm.get("state") != "finished":
+        bar_bg = pygame.Rect(40, main_card.bottom - 34, 400, 10)
+        pygame.draw.rect(surface, t.white, bar_bg, border_radius=5)
+        if prog > 0:
+            pygame.draw.rect(surface, t.navy, pygame.Rect(bar_bg.x, bar_bg.y, max(8, int(bar_bg.width * prog)), 10), border_radius=5)
+    elif not connected:
+        draw_pill(surface, fonts, 170, main_card.bottom - 38, "Reconnecting...", t.coral_soft, t.navy)
+
+
 # --- PAGE 1: HOME ---
 
 def render_home_screen(
@@ -212,48 +260,15 @@ def render_home_screen(
     surface.blit(fonts.caption.render(date_str, True, t.muted), (18, 33))
 
     clock_card = pygame.Rect(16, 54, 448, 108)
-    desk_timer = (snapshot or {}).get("desk_timer") or {}
-    sw = desk_timer.get("stopwatch") or {}
-    tm = desk_timer.get("timer") or {}
-    sw_active = sw.get("state") in ("running", "paused")
-    tm_active = tm.get("state") in ("running", "paused", "finished")
-
-    if tm_active or sw_active:
-        # Dedicated Timer / Stopwatch UI inside the Home Clock card
-        card_col = t.coral_soft if tm.get("state") == "finished" else (t.yellow_soft if tm_active else t.sky_soft)
-        draw_soft_card(surface, clock_card, color=card_col, radius=22)
-        if tm_active:
-            lbl = str(tm.get("label") or "TIMER").upper()[:16]
-            st_lbl = "TIME'S UP!" if tm.get("state") == "finished" else str(tm.get("state", "")).upper()
-            val_str = "00:00" if tm.get("state") == "finished" else format_seconds(tm.get("remaining_seconds", 0))
-            dur = max(1.0, float(tm.get("duration_seconds") or 1.0))
-            rem = max(0.0, float(tm.get("remaining_seconds") or 0.0))
-            prog = min(1.0, rem / dur)
-            surface.blit(fonts.caption_bold.render(f"{lbl}  •  {st_lbl}", True, t.navy), (clock_card.x + 18, clock_card.y + 12))
-            v_surf = fonts.clock_xl.render(val_str, True, t.navy)
-            surface.blit(v_surf, (clock_card.x + 18, clock_card.y + 30))
-            bar_bg = pygame.Rect(clock_card.x + 18, clock_card.bottom - 18, clock_card.width - 36, 7)
-            pygame.draw.rect(surface, t.white, bar_bg, border_radius=4)
-            if prog > 0:
-                pygame.draw.rect(surface, t.navy, pygame.Rect(bar_bg.x, bar_bg.y, max(6, int(bar_bg.width * prog)), 7), border_radius=4)
-            draw_pill(surface, fonts, clock_card.right - 92, clock_card.y + 12, now_local.strftime("%H:%M"), t.white, t.navy, radius=10)
-        else:
-            st_lbl = str(sw.get("state", "")).upper()
-            val_str = format_seconds(sw.get("elapsed_seconds", 0))
-            surface.blit(fonts.caption_bold.render(f"STOPWATCH  •  {st_lbl}", True, t.navy), (clock_card.x + 18, clock_card.y + 14))
-            v_surf = fonts.clock_xl.render(val_str, True, t.navy)
-            surface.blit(v_surf, (clock_card.x + 18, clock_card.y + 36))
-            draw_pill(surface, fonts, clock_card.right - 92, clock_card.y + 12, now_local.strftime("%H:%M"), t.white, t.navy, radius=10)
-    else:
-        draw_soft_card(surface, clock_card, color=t.white, radius=22)
-        time_str = now_local.strftime("%H:%M")
-        ampm_str = now_local.strftime("%p")
-        t_surf = fonts.clock_xxl.render(time_str, True, t.navy)
-        am_surf = fonts.h2.render(ampm_str, True, t.muted)
-        total_clock_w = t_surf.get_width() + 10 + am_surf.get_width()
-        cx_start = clock_card.centerx - total_clock_w // 2
-        surface.blit(t_surf, (cx_start, clock_card.centery - t_surf.get_height() // 2))
-        surface.blit(am_surf, (cx_start + t_surf.get_width() + 10, clock_card.centery + 8))
+    draw_soft_card(surface, clock_card, color=t.white, radius=22)
+    time_str = now_local.strftime("%H:%M")
+    ampm_str = now_local.strftime("%p")
+    t_surf = fonts.clock_xxl.render(time_str, True, t.navy)
+    am_surf = fonts.h2.render(ampm_str, True, t.muted)
+    total_clock_w = t_surf.get_width() + 10 + am_surf.get_width()
+    cx_start = clock_card.centerx - total_clock_w // 2
+    surface.blit(t_surf, (cx_start, clock_card.centery - t_surf.get_height() // 2))
+    surface.blit(am_surf, (cx_start + t_surf.get_width() + 10, clock_card.centery + 8))
 
     card_w, card_h, gap, y_row = 142, 112, 11, 174
 
@@ -327,7 +342,7 @@ def render_reminders_screen(
         surface.set_clip(None)
         return 0
 
-    card_h, gap = 62, 10
+    card_h, gap = 74, 10
     total_h = len(reminders) * (card_h + gap)
     max_scroll = max(0, total_h - list_area.height + 8)
     clamped_scroll = max(0, min(scroll_y, max_scroll))
@@ -341,18 +356,23 @@ def render_reminders_screen(
             bg = t.white if done else pastels[idx % len(pastels)]
             draw_soft_card(surface, card, color=bg, radius=16)
 
-            cx, cy = 42, y + 31
+            cx, cy = 42, y + 37
             pygame.draw.circle(surface, t.mint if done else t.white, (cx, cy), 10)
             pygame.draw.circle(surface, t.navy, (cx, cy), 10, width=2)
             if done:
                 pygame.draw.line(surface, t.navy, (cx - 4, cy), (cx - 1, cy + 4), 2)
                 pygame.draw.line(surface, t.navy, (cx - 1, cy + 4), (cx + 4, cy - 3), 2)
 
-            title = str(r.get("title") or "")[:28]
-            surface.blit(fonts.body_bold.render(title, True, t.muted if done else t.navy), (64, y + 12))
+            full_title = str(r.get("title") or "")
+            line1 = full_title[:36]
+            line2 = full_title[36:72]
+            t_col = t.muted if done else t.navy
+            surface.blit(fonts.body_bold.render(line1, True, t_col), (64, y + 10))
+            if line2:
+                surface.blit(fonts.body.render(line2, True, t_col), (64, y + 28))
             t_str = utc_iso_to_local_str(r.get("remind_at"), "%d %b • %H:%M")
-            surface.blit(fonts.caption.render(t_str, True, t.muted), (64, y + 34))
-            draw_pill(surface, fonts, 370, y + 19, "Done" if done else "Upcoming", t.white if done else t.bg, t.navy)
+            surface.blit(fonts.caption.render(t_str, True, t.muted), (64, y + 48 if line2 else y + 36))
+            draw_pill(surface, fonts, 370, y + 25, "Done" if done else "Upcoming", t.white if done else t.bg, t.navy)
         y += card_h + gap
 
     surface.set_clip(None)

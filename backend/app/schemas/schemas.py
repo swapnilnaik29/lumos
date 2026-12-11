@@ -201,12 +201,12 @@ class AlarmOut(BaseModel):
 
 
 class ReminderCreate(BaseModel):
-    title: str = Field(min_length=1, max_length=200)
+    title: str = Field(min_length=1, max_length=1000)
     remind_at: datetime
 
 
 class ReminderUpdate(BaseModel):
-    title: str | None = Field(default=None, min_length=1, max_length=200)
+    title: str | None = Field(default=None, min_length=1, max_length=1000)
     remind_at: datetime | None = None
     completed: bool | None = None
 

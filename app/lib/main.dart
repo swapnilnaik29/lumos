@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'screens/alarms_screen.dart';
 import 'screens/analytics_screen.dart';
 import 'screens/dashboard_screen.dart';
+import 'screens/desk_timer_override_screen.dart';
 import 'screens/pairing_screen.dart';
 import 'screens/reminders_screen.dart';
 import 'screens/settings_screen.dart';
@@ -11,6 +12,7 @@ import 'screens/study_screen.dart';
 import 'screens/tasks_screen.dart';
 import 'services/lumos_api_service.dart';
 import 'services/voice/alarm_player_service.dart';
+import 'services/voice/posture_cue_service.dart';
 import 'services/voice/voice_session_manager.dart';
 import 'theme/lumos_theme.dart';
 import 'widgets/bumblebee_indicator.dart';
@@ -74,10 +76,11 @@ class LumosShell extends StatefulWidget {
   State<LumosShell> createState() => _LumosShellState();
 }
 
-class _LumosShellState extends State<LumosShell> {
+class _LumosShellState extends State<LumosShell> with WidgetsBindingObserver {
   late final LumosApiService _api;
   late final VoiceSessionManager _voice;
   late final AlarmPlayerService _alarmPlayer;
+  late final PostureCueService _postureCues;
   late final bool _ownsApi;
   final PageController _pageController = PageController();
   int _tabIndex = 0;
@@ -85,6 +88,7 @@ class _LumosShellState extends State<LumosShell> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     if (widget.api != null) {
       _api = widget.api!;
       _ownsApi = false;
@@ -97,6 +101,10 @@ class _LumosShellState extends State<LumosShell> {
     }
     _voice = VoiceSessionManager(api: _api);
     _alarmPlayer = AlarmPlayerService(api: _api);
+    _postureCues = PostureCueService(
+      api: _api,
+      isBusy: () => _voice.isActive || _alarmPlayer.isRinging,
+    );
     if (widget.autoConnect) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _voice.initWakeWordOnStartup();
@@ -105,8 +113,18 @@ class _LumosShellState extends State<LumosShell> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.detached) {
+      _voice.cleanupOnExit();
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _postureCues.dispose();
     _alarmPlayer.dispose();
+    _voice.cleanupOnExit();
     _voice.dispose();
     _pageController.dispose();
     if (_ownsApi) {
@@ -157,6 +175,26 @@ class _LumosShellState extends State<LumosShell> {
           );
         }
 
+        final dt = _api.snapshot?['desk_timer'] as Map<String, dynamic>? ?? {};
+        final swState = (dt['stopwatch'] as Map<String, dynamic>?)?['state'] as String? ?? 'idle';
+        final tmState = (dt['timer'] as Map<String, dynamic>?)?['state'] as String? ?? 'idle';
+        final deskTimerActive = swState == 'running' ||
+            swState == 'paused' ||
+            tmState == 'running' ||
+            tmState == 'paused' ||
+            tmState == 'finished';
+        if (deskTimerActive) {
+          return ThemeBackdrop(
+            themeName: themeKey,
+            child: Stack(
+              children: [
+                DeskTimerOverrideScreen(api: _api),
+                BumblebeeIndicator(voice: _voice),
+              ],
+            ),
+          );
+        }
+
         const titles = ['LUMOS', 'Study', 'Reminders', 'Tasks', 'Alarms', 'Analytics'];
 
         return ThemeBackdrop(
@@ -174,6 +212,23 @@ class _LumosShellState extends State<LumosShell> {
                 ),
               ),
               actions: [
+                AnimatedBuilder(
+                  animation: _postureCues,
+                  builder: (context, _) {
+                    return IconButton(
+                      tooltip: _postureCues.muted
+                          ? 'Unmute Bumblebee posture alerts'
+                          : 'Mute Bumblebee posture alerts',
+                      icon: Icon(
+                        _postureCues.muted
+                            ? Icons.volume_off_rounded
+                            : Icons.volume_up_rounded,
+                        color: _postureCues.muted ? LumosTheme.muted : LumosTheme.navy,
+                      ),
+                      onPressed: () => _postureCues.setMuted(!_postureCues.muted),
+                    );
+                  },
+                ),
                 AnimatedBuilder(
                   animation: _voice,
                   builder: (context, _) {

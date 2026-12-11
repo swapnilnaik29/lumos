@@ -47,7 +47,9 @@ def _parse_iso_dt(value: str | None) -> datetime | None:
         cleaned = cleaned[:-1] + "+00:00"
     dt = datetime.fromisoformat(cleaned)
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        # Treat naive timestamps as local time before converting to UTC
+        local_tz = datetime.now().astimezone().tzinfo
+        dt = dt.replace(tzinfo=local_tz)
     return dt.astimezone(timezone.utc)
 
 
@@ -167,14 +169,28 @@ async def create_reminder(
     title: str,
     remind_at_iso: str | None = None,
     minutes_from_now: int | None = None,
+    time_hhmm: str | None = None,
+    day_offset: int = 0,
 ) -> dict[str, Any]:
-    """Create a reminder. Provide either remind_at_iso (ISO-8601) or minutes_from_now."""
+    """Create a reminder using minutes_from_now, local time_hhmm (+ day_offset), or remind_at_iso."""
     if minutes_from_now is not None:
         remind_dt = datetime.now(timezone.utc) + timedelta(minutes=max(1, int(minutes_from_now)))
+    elif time_hhmm:
+        parts = time_hhmm.strip().split(":")
+        if len(parts) != 2:
+            return {"error": "time_hhmm must be HH:MM (24-hour)."}
+        hh, mm = int(parts[0]), int(parts[1])
+        now_local = datetime.now().astimezone()
+        target_local = (now_local + timedelta(days=int(day_offset))).replace(
+            hour=hh, minute=mm, second=0, microsecond=0
+        )
+        if day_offset == 0 and target_local <= now_local:
+            target_local = target_local + timedelta(days=1)
+        remind_dt = target_local.astimezone(timezone.utc)
     elif remind_at_iso:
         remind_dt = _parse_iso_dt(remind_at_iso)
     else:
-        return {"error": "Provide either remind_at_iso or minutes_from_now."}
+        return {"error": "Provide minutes_from_now, time_hhmm, or remind_at_iso."}
 
     if remind_dt is None:
         return {"error": "Invalid reminder timestamp."}
@@ -987,13 +1003,15 @@ OPENAI_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "create_reminder",
-            "description": "Create a reminder using either minutes_from_now or ISO timestamp remind_at_iso.",
+            "description": "Create a reminder using minutes_from_now, local 24h time_hhmm (+ day_offset: 0=today, 1=tomorrow), or ISO timestamp remind_at_iso.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "title": {"type": "string"},
                     "remind_at_iso": {"type": "string", "description": "ISO-8601 timestamp with timezone"},
                     "minutes_from_now": {"type": "integer", "description": "Relative minutes from now"},
+                    "time_hhmm": {"type": "string", "description": "Local 24-hour time HH:MM, e.g. 08:00 or 20:30"},
+                    "day_offset": {"type": "integer", "description": "Days from today (0=today, 1=tomorrow)"},
                 },
                 "required": ["title"],
             },

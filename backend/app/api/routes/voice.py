@@ -8,11 +8,29 @@ from typing import Any
 from fastapi import APIRouter, File, Form, UploadFile, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
+from app.core.config import get_settings
+from app.database.repositories.repositories import get_or_create_profile
+from app.database.session import SessionLocal
+from app.voice.tts_service import tts_service
 from app.voice.voice_session import voice_session_manager
 
 logger = logging.getLogger("lumos.api.voice")
 
 router = APIRouter(tags=["voice"])
+
+_CUE_AUDIO_CACHE: dict[tuple[str, str, str], str] = {}
+
+
+def _build_cue_texts(name: str) -> dict[str, str]:
+    clean = (name or "Friend").strip() or "Friend"
+    return {
+        "attention_lost": f"Focus on your work, {clean}.",
+        "person_absent": f"Hey {clean}, come back to your desk and focus.",
+        "posture_slouch": f"Don't slouch, {clean}. Sit straight.",
+        "posture_head_tilt": f"Keep your head straight, {clean}.",
+        "posture_shoulder_tilt": f"Sit straight and level your shoulders, {clean}.",
+        "posture_generic": f"Sit straight, {clean}.",
+    }
 
 
 class WakeRequest(BaseModel):
@@ -37,6 +55,42 @@ class EndSessionRequest(BaseModel):
 async def voice_status() -> dict[str, Any]:
     """Return current Bumblebee voice session and configuration readiness."""
     return voice_session_manager.get_status()
+
+
+@router.get("/api/v1/voice/cues")
+async def get_cached_voice_cues(name: str | None = None) -> dict[str, Any]:
+    """Return pre-synthesized Bumblebee WAV cues for posture & attention (cached)."""
+    settings = get_settings()
+    if not name or not name.strip():
+        with SessionLocal() as db:
+            profile = get_or_create_profile(db)
+            user_name = profile.name or "Friend"
+    else:
+        user_name = name.strip()
+
+    speaker = settings.sarvam_tts_speaker
+    texts = _build_cue_texts(user_name)
+    cues: dict[str, str] = {}
+
+    for key, text in texts.items():
+        cache_key = (key, user_name, speaker)
+        if cache_key in _CUE_AUDIO_CACHE:
+            cues[key] = _CUE_AUDIO_CACHE[cache_key]
+            continue
+        try:
+            tts_res = await tts_service.synthesize(text, language_code="en-IN")
+            b64 = tts_res.get("audio_base64") or ""
+            if b64:
+                _CUE_AUDIO_CACHE[cache_key] = b64
+                cues[key] = b64
+        except Exception as exc:
+            logger.warning("Failed to synthesize cue %s: %s", key, exc)
+
+    return {
+        "user_name": user_name,
+        "speaker": speaker,
+        "cues": cues,
+    }
 
 
 @router.post("/api/v1/voice/wake")

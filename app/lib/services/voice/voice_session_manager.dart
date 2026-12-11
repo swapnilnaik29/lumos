@@ -73,11 +73,11 @@ class VoiceSessionManager extends ChangeNotifier {
   double _micLevel = 0.0;
   double get micLevel => _micLevel;
 
-  // Eager VAD parameters (loud & near voice only)
-  int silenceTimeoutMs = 600;
-  double speechThresholdDb = -16.0;
+  // Loud & near voice only; 2s silence to stop
+  int silenceTimeoutMs = 2000;
+  double speechThresholdDb = -12.0;
   double _noiseFloorDb = -42.0;
-  double _activeSpeechThreshold = -16.0;
+  double _activeSpeechThreshold = -12.0;
   final List<double> _calibrationSamples = [];
 
   Timer? _vadTimer;
@@ -182,40 +182,41 @@ class VoiceSessionManager extends ChangeNotifier {
 
   Future<void> _initAndStartForegroundService() async {
     if (kIsWeb || !Platform.isAndroid) return;
-    FlutterForegroundTask.initCommunicationPort();
     FlutterForegroundTask.init(
       androidNotificationOptions: AndroidNotificationOptions(
-        channelId: 'bumblebee_voice_channel',
+        channelId: 'bumblebee_silent_v2',
         channelName: 'Bumblebee Wake Listener',
-        channelDescription: 'Keeps local wake-word listening active for LUMOS.',
-        channelImportance: NotificationChannelImportance.LOW,
-        priority: NotificationPriority.LOW,
+        channelDescription: 'Silent wake-word standby for LUMOS.',
+        channelImportance: NotificationChannelImportance.MIN,
+        priority: NotificationPriority.MIN,
+        enableVibration: false,
+        playSound: false,
       ),
       iosNotificationOptions: const IOSNotificationOptions(
         showNotification: false,
         playSound: false,
       ),
       foregroundTaskOptions: ForegroundTaskOptions(
-        eventAction: ForegroundTaskEventAction.repeat(15000),
-        autoRunOnBoot: true,
-        allowWakeLock: true,
-        allowWifiLock: true,
+        eventAction: ForegroundTaskEventAction.nothing(),
+        autoRunOnBoot: false,
+        allowWakeLock: false,
+        allowWifiLock: false,
       ),
     );
-    try {
-      if (!await FlutterForegroundTask.isIgnoringBatteryOptimizations) {
-        await FlutterForegroundTask.requestIgnoreBatteryOptimization();
-      }
-    } catch (_) {}
     final running = await FlutterForegroundTask.isRunningService;
     if (!running) {
       await FlutterForegroundTask.startService(
         serviceId: 256,
-        notificationTitle: 'LUMOS Bumblebee Active',
-        notificationText: 'Say "Bumblebee" anytime',
+        notificationTitle: 'LUMOS Bumblebee',
+        notificationText: 'Say "Bumblebee" to talk',
         callback: startBumblebeeForegroundCallback,
       );
     }
+  }
+
+  Future<void> cleanupOnExit() async {
+    await _wakeWord.stop();
+    await _stopForegroundService();
   }
 
   Future<void> _stopForegroundService() async {
@@ -340,7 +341,7 @@ class VoiceSessionManager extends ChangeNotifier {
     _vadTimer = Timer.periodic(const Duration(milliseconds: 80), (_) => _pollVad());
 
     _maxUtteranceTimer?.cancel();
-    _maxUtteranceTimer = Timer(const Duration(seconds: 6), () {
+    _maxUtteranceTimer = Timer(const Duration(seconds: 20), () {
       if (_heardSpeechInUtterance) {
         _finalizeUtterance();
       } else {
@@ -368,14 +369,14 @@ class VoiceSessionManager extends ChangeNotifier {
         return;
       }
 
-      // Dynamic speech threshold: loud & near voice only (>= -16 dB and 13 dB above room noise)
+      // Dynamic speech threshold: reasonably loud & near voice only (>= -12 dB and 15 dB above room noise)
       _activeSpeechThreshold =
-          (_noiseFloorDb + 13.0).clamp(speechThresholdDb, -5.0);
+          (_noiseFloorDb + 15.0).clamp(speechThresholdDb, -4.0);
 
       if (db >= _activeSpeechThreshold) {
         _consecutiveSpeechFrames++;
-        // Require 2 consecutive frames (~160ms) to start or extend speech
-        if (_consecutiveSpeechFrames >= 2) {
+        final needed = _heardSpeechInUtterance ? 2 : 3;
+        if (_consecutiveSpeechFrames >= needed) {
           _heardSpeechInUtterance = true;
           _lastSpeechDetectedAt = now;
         }
@@ -385,15 +386,15 @@ class VoiceSessionManager extends ChangeNotifier {
         if (!_heardSpeechInUtterance) {
           _noiseFloorDb = (_noiseFloorDb * 0.85) + (db * 0.15);
         }
-        // Very eager auto-stop: 600ms of silence after speech stops -> finalize immediately
+        // Wait 2 seconds of complete silence / only low voices before stopping
         if (_heardSpeechInUtterance && _lastSpeechDetectedAt != null) {
           final silenceMs = now.difference(_lastSpeechDetectedAt!).inMilliseconds;
           if (silenceMs >= silenceTimeoutMs) {
             await _finalizeUtterance();
           }
         } else if (!_heardSpeechInUtterance && _utteranceStartedAt != null) {
-          // No loud/near speech within 2.5 seconds -> turn off Bumblebee immediately
-          if (now.difference(_utteranceStartedAt!).inMilliseconds >= 2500) {
+          // Only silence or low background noise for 3 seconds -> turn off Bumblebee
+          if (now.difference(_utteranceStartedAt!).inMilliseconds >= 3000) {
             await cancelSession();
           }
         }

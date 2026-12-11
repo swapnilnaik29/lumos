@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:speech_to_text/speech_recognition_error.dart';
 import 'package:speech_to_text/speech_recognition_result.dart';
 import 'package:speech_to_text/speech_to_text.dart';
@@ -9,6 +11,7 @@ import 'package:speech_to_text/speech_to_text.dart';
 /// Never streams audio to the LUMOS backend during standby.
 /// Suspends automatically while an active voice conversation is running.
 class WakeWordService {
+  static const _audioChannel = MethodChannel('lumos/audio_control');
   final SpeechToText _stt = SpeechToText();
   bool _initialized = false;
   bool _enabled = false;
@@ -69,10 +72,12 @@ class WakeWordService {
     _restartTimer?.cancel();
     if (_listening || _stt.isListening) {
       _listening = false;
+      await _setBeepMute(true);
       try {
         await _stt.stop();
         await _stt.cancel();
       } catch (_) {}
+      Future.delayed(const Duration(milliseconds: 350), () => _setBeepMute(false));
     }
   }
 
@@ -92,12 +97,21 @@ class WakeWordService {
       await _stt.stop();
       await _stt.cancel();
     } catch (_) {}
+    await _setBeepMute(false);
+  }
+
+  Future<void> _setBeepMute(bool mute) async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    try {
+      await _audioChannel.invokeMethod('setBeepMute', {'mute': mute});
+    } catch (_) {}
   }
 
   Future<void> _beginListeningCycle() async {
     if (!_enabled || _suspended || !_initialized || _listening) return;
     if (_stt.isListening) return;
     _listening = true;
+    await _setBeepMute(true);
     try {
       await _stt.listen(
         onResult: _onSpeechResult,
@@ -105,9 +119,9 @@ class WakeWordService {
           onDevice: _preferOnDevice,
           partialResults: true,
           cancelOnError: false,
-          listenMode: ListenMode.confirmation,
-          listenFor: const Duration(seconds: 30),
-          pauseFor: const Duration(seconds: 4),
+          listenMode: ListenMode.dictation,
+          listenFor: const Duration(seconds: 60),
+          pauseFor: const Duration(seconds: 12),
         ),
       );
     } catch (_) {
@@ -115,7 +129,9 @@ class WakeWordService {
       if (_preferOnDevice) {
         _preferOnDevice = false;
       }
-      _scheduleRestart(delayMs: 500);
+      _scheduleRestart(delayMs: 1500);
+    } finally {
+      Future.delayed(const Duration(milliseconds: 450), () => _setBeepMute(false));
     }
   }
 
@@ -141,7 +157,7 @@ class WakeWordService {
     if (status == 'notListening' || status == 'done') {
       _listening = false;
       if (_enabled && !_suspended) {
-        _scheduleRestart(delayMs: 250);
+        _scheduleRestart(delayMs: 1200);
       }
     }
   }
@@ -163,13 +179,13 @@ class WakeWordService {
     }
     if (_enabled && !_suspended) {
       final delay = error.errorMsg.contains('busy')
-          ? 1100
-          : (error.permanent ? 1200 : 350);
+          ? 2000
+          : (error.permanent ? 2500 : 1200);
       _scheduleRestart(delayMs: delay);
     }
   }
 
-  void _scheduleRestart({int delayMs = 350}) {
+  void _scheduleRestart({int delayMs = 1200}) {
     _restartTimer?.cancel();
     if (!_enabled || _suspended) return;
     _restartTimer = Timer(Duration(milliseconds: delayMs), () {
