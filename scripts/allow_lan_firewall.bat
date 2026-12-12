@@ -1,5 +1,5 @@
 @echo off
-echo Adding Windows Firewall inbound rules for LUMOS (TCP 8000 Backend, TCP 8080 Admin)...
+echo Adding Windows Firewall inbound rules for LUMOS (TCP 8000 Backend, TCP 8002 Camera Stream, UDP 8001 Camera UDP, TCP 8080 Admin)...
 
 net session >nul 2>&1
 if %errorlevel% neq 0 (

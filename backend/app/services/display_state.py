@@ -97,7 +97,6 @@ def build_display_state_snapshot(db: Session) -> dict:
         },
         camera_connected=camera_ingestion.is_connected(),
         camera_fps=camera_ingestion.get_fps(),
+        desk_timer=desk_timer_service.to_dict(),
     )
-    data = snapshot.model_dump(mode="json")
-    data["desk_timer"] = desk_timer_service.to_dict()
-    return data
+    return snapshot.model_dump(mode="json")

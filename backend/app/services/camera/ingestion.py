@@ -3,7 +3,8 @@
 NOT a FIFO queue:
 - Maintains at most ONE pending complete, validated JPEG frame.
 - Newly arriving complete frames atomically replace any older pending frame.
-- Protects against out-of-order frames and 32-bit sequence rollover.
+- Protects against out-of-order frames, 32-bit sequence rollover, and camera reconnects.
+- Computes rolling-window FPS (never poisoned by past disconnects or stale timestamps).
 - Never blocks reception on vision inference.
 """
 
@@ -19,6 +20,9 @@ from datetime import datetime, timezone
 from app.core.config import get_settings
 
 logger = logging.getLogger("lumos.camera.ingestion")
+
+FPS_WINDOW_SECONDS = 3.0
+RECONNECT_SEQ_RESET_SECONDS = 2.0
 
 
 @dataclass
@@ -58,15 +62,18 @@ class CameraIngestionService:
         self._cond = threading.Condition()
         self._latest_frame: FramePacket | None = None
         self._latest_jpeg: bytes | None = None
+        self._frame_version: int = 0
+        self._active_device_id: str | None = None
 
         self._total_received: int = 0
         self._total_dropped: int = 0
         self._total_processed: int = 0
         self._last_seq_by_device: dict[str, int] = {}
+        self._last_received_by_device: dict[str, float] = {}
         self._last_received_monotonic: float | None = None
 
-        self._recent_recv_ts: deque[float] = deque(maxlen=60)
-        self._recent_proc_ts: deque[float] = deque(maxlen=60)
+        self._recent_recv_ts: deque[float] = deque(maxlen=300)
+        self._recent_proc_ts: deque[float] = deque(maxlen=300)
 
         self._receive_ms: deque[float] = deque(maxlen=60)
         self._queue_insert_ms: deque[float] = deque(maxlen=60)
@@ -91,11 +98,29 @@ class CameraIngestionService:
             "udp_missing_chunks_est": 0,
             "udp_sequence_gaps": 0,
         }
+        # TCP stream server stats snapshot updated by CameraStreamServer
+        self._stream_stats: dict = {
+            "tcp_stream_running": False,
+            "tcp_stream_port": 8002,
+            "tcp_active_clients": 0,
+            "tcp_frames_received": 0,
+            "tcp_bind_error": None,
+        }
         self._last_perf_log_mono: float = 0.0
 
     def update_udp_stats(self, udp_stats: dict) -> None:
         with self._cond:
-            self._udp_stats = dict(udp_stats)
+            self._udp_stats.update(udp_stats)
+
+    def update_stream_server_stats(self, stream_stats: dict) -> None:
+        with self._cond:
+            self._stream_stats.update(stream_stats)
+
+    def reset_device_sequence(self, device_id: str) -> None:
+        """Reset tracked sequence for a device (e.g. on fresh TCP reconnect)."""
+        with self._cond:
+            self._last_seq_by_device.pop(device_id, None)
+            self._last_received_by_device.pop(device_id, None)
 
     def ingest_jpeg(
         self,
@@ -119,12 +144,23 @@ class CameraIngestionService:
 
         with self._cond:
             prev_seq = self._last_seq_by_device.get(device_id)
-            if prev_seq is not None and sequence > 0 and not is_newer_sequence(sequence, prev_seq):
+            prev_mono = self._last_received_by_device.get(device_id)
+            timed_out_reconnect = (
+                prev_mono is not None and (now_mono - prev_mono) >= RECONNECT_SEQ_RESET_SECONDS
+            )
+
+            if (
+                prev_seq is not None
+                and sequence > 0
+                and not timed_out_reconnect
+                and not is_newer_sequence(sequence, prev_seq)
+            ):
                 stale_seq = True
                 self._total_dropped += 1
             else:
                 if sequence > 0:
                     self._last_seq_by_device[device_id] = sequence
+                self._last_received_by_device[device_id] = now_mono
 
                 if self._latest_frame is not None:
                     self._total_dropped += 1
@@ -142,12 +178,14 @@ class CameraIngestionService:
                     queue_insert_ms=q_ms,
                 )
                 self._latest_jpeg = jpeg_bytes
+                self._frame_version += 1
+                self._active_device_id = device_id
                 self._total_received += 1
                 self._last_received_monotonic = now_mono
                 self._recent_recv_ts.append(now_mono)
                 self._receive_ms.append(receive_ms)
                 self._queue_insert_ms.append(q_ms)
-                self._cond.notify()
+                self._cond.notify_all()
 
         if stale_seq:
             return True, True
@@ -231,6 +269,10 @@ class CameraIngestionService:
         with self._cond:
             return self._latest_jpeg
 
+    def get_latest_jpeg_with_version(self) -> tuple[bytes | None, int]:
+        with self._cond:
+            return self._latest_jpeg, self._frame_version
+
     def is_connected(self) -> bool:
         settings = get_settings()
         with self._cond:
@@ -239,30 +281,72 @@ class CameraIngestionService:
             return (time.monotonic() - self._last_received_monotonic) <= settings.camera_stale_seconds
 
     @staticmethod
-    def _calc_fps(ts_deque: deque[float]) -> float:
+    def _calc_fps(
+        ts_deque: deque[float],
+        now_mono: float | None = None,
+        stale_seconds: float | None = None,
+    ) -> float:
+        """Compute rolling-window FPS over the last FPS_WINDOW_SECONDS.
+
+        Prevents stale timestamps from past disconnects from dragging FPS down
+        to 1-2 FPS on reconnect, and drops cleanly to 0.0 when camera is stale.
+        """
         if len(ts_deque) < 2:
             return 0.0
-        span = ts_deque[-1] - ts_deque[0]
-        if span <= 0:
+        now = now_mono if now_mono is not None else time.monotonic()
+        if stale_seconds is not None and (now - ts_deque[-1]) > stale_seconds:
             return 0.0
-        return round((len(ts_deque) - 1) / span, 2)
+
+        cutoff = now - FPS_WINDOW_SECONDS
+        # Prune expired timestamps from the left in O(k)
+        while len(ts_deque) > 2 and ts_deque[0] < cutoff:
+            ts_deque.popleft()
+
+        recent = [t for t in ts_deque if t >= cutoff]
+        if len(recent) < 2:
+            return 0.0
+        span = recent[-1] - recent[0]
+        if span <= 1e-6:
+            return 0.0
+        return round((len(recent) - 1) / span, 2)
 
     @staticmethod
     def _avg(d: deque[float]) -> float:
         return round(sum(d) / len(d), 2) if d else 0.0
 
     def get_fps(self) -> float:
+        settings = get_settings()
+        now_mono = time.monotonic()
         with self._cond:
-            return self._calc_fps(self._recent_recv_ts)
+            return self._calc_fps(
+                self._recent_recv_ts,
+                now_mono=now_mono,
+                stale_seconds=float(settings.camera_stale_seconds),
+            )
 
     def get_stats(self) -> dict:
+        settings = get_settings()
+        now_mono = time.monotonic()
+        stale_sec = float(settings.camera_stale_seconds)
         with self._cond:
-            recv_fps = self._calc_fps(self._recent_recv_ts)
-            proc_fps = self._calc_fps(self._recent_proc_ts)
+            connected = (
+                self._last_received_monotonic is not None
+                and (now_mono - self._last_received_monotonic) <= stale_sec
+            )
+            last_age_sec = (
+                round(max(0.0, now_mono - self._last_received_monotonic), 2)
+                if self._last_received_monotonic is not None
+                else None
+            )
+            recv_fps = self._calc_fps(self._recent_recv_ts, now_mono=now_mono, stale_seconds=stale_sec)
+            proc_fps = self._calc_fps(self._recent_proc_ts, now_mono=now_mono, stale_seconds=stale_sec)
             total = self._total_received + self._total_dropped
             drop_pct = round((self._total_dropped / total) * 100.0, 1) if total > 0 else 0.0
             return {
-                "connected": self.is_connected(),
+                "connected": connected,
+                "active_device_id": self._active_device_id,
+                "frame_version": self._frame_version,
+                "last_frame_age_seconds": last_age_sec,
                 "fps": recv_fps,
                 "received_fps": recv_fps,
                 "processed_fps": proc_fps,
@@ -285,6 +369,7 @@ class CameraIngestionService:
                 "avg_inference_ms": self._avg(self._inference_ms),
                 "avg_total_latency_ms": self._avg(self._total_latency_ms),
                 **self._udp_stats,
+                **self._stream_stats,
             }
 
 

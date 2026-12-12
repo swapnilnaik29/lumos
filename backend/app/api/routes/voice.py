@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import json
 import logging
 from typing import Any
 
@@ -18,7 +20,9 @@ logger = logging.getLogger("lumos.api.voice")
 
 router = APIRouter(tags=["voice"])
 
-_CUE_AUDIO_CACHE: dict[tuple[str, str, str], str] = {}
+_CUE_AUDIO_CACHE: OrderedDict[tuple[str, str, str], str] = OrderedDict()
+_MAX_CUE_CACHE_ENTRIES = 64
+_MAX_WS_AUDIO_BUFFER_BYTES = 10 * 1024 * 1024  # 10 MB safety cap
 
 
 def _build_cue_texts(name: str) -> dict[str, str]:
@@ -75,6 +79,7 @@ async def get_cached_voice_cues(name: str | None = None) -> dict[str, Any]:
     for key, text in texts.items():
         cache_key = (key, user_name, speaker)
         if cache_key in _CUE_AUDIO_CACHE:
+            _CUE_AUDIO_CACHE.move_to_end(cache_key)
             cues[key] = _CUE_AUDIO_CACHE[cache_key]
             continue
         try:
@@ -82,6 +87,8 @@ async def get_cached_voice_cues(name: str | None = None) -> dict[str, Any]:
             b64 = tts_res.get("audio_base64") or ""
             if b64:
                 _CUE_AUDIO_CACHE[cache_key] = b64
+                if len(_CUE_AUDIO_CACHE) > _MAX_CUE_CACHE_ENTRIES:
+                    _CUE_AUDIO_CACHE.popitem(last=False)
                 cues[key] = b64
         except Exception as exc:
             logger.warning("Failed to synthesize cue %s: %s", key, exc)
@@ -163,15 +170,19 @@ async def voice_websocket(websocket: WebSocket) -> None:
                 break
 
             if "bytes" in message and message["bytes"] is not None:
-                audio_buffer.extend(message["bytes"])
+                chunk = message["bytes"]
+                if len(audio_buffer) + len(chunk) <= _MAX_WS_AUDIO_BUFFER_BYTES:
+                    audio_buffer.extend(chunk)
+                else:
+                    logger.warning("Voice WS audio buffer limit reached; ignoring extra bytes")
                 continue
 
             if "text" in message and message["text"] is not None:
-                import json
-
                 try:
                     data = json.loads(message["text"])
                 except Exception:
+                    continue
+                if not isinstance(data, dict):
                     continue
 
                 action = data.get("action")
@@ -190,7 +201,11 @@ async def voice_websocket(websocket: WebSocket) -> None:
                     )
                 elif action == "audio_config":
                     is_raw_pcm = bool(data.get("is_raw_pcm", False))
-                    sample_rate = int(data.get("sample_rate", 16000))
+                    try:
+                        parsed_sr = int(data.get("sample_rate", 16000))
+                        sample_rate = max(8000, min(48000, parsed_sr))
+                    except (TypeError, ValueError):
+                        sample_rate = 16000
                 elif action == "end_utterance":
                     chunk_bytes = bytes(audio_buffer)
                     audio_buffer.clear()

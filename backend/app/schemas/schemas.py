@@ -4,7 +4,16 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Any, Literal
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+def _strip_non_empty(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("Value must not be blank or whitespace-only")
+    return cleaned
 
 
 class HealthResponse(BaseModel):
@@ -36,6 +45,11 @@ class UserProfileUpdate(BaseModel):
     normal_posture_enabled: bool | None = None
     ui_theme: Literal["pastel", "winter", "sunset", "forest", "racetrack", "hogwarts"] | None = None
 
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str | None) -> str | None:
+        return _strip_non_empty(v)
+
 
 class DeviceStatusOut(BaseModel):
     device_id: str
@@ -62,6 +76,11 @@ class DeviceAdminUpdateIn(BaseModel):
     admin_enabled: bool | None = None
     name: str | None = Field(default=None, min_length=1, max_length=120)
 
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str | None) -> str | None:
+        return _strip_non_empty(v)
+
 
 class PairingQRResponse(BaseModel):
     device_id: str
@@ -75,6 +94,13 @@ class PairingSubmitIn(BaseModel):
     device_id: str
     pairing_token: str
     user_name: str = Field(min_length=1, max_length=120)
+
+    @field_validator("user_name")
+    @classmethod
+    def _validate_user_name(cls, v: str) -> str:
+        res = _strip_non_empty(v)
+        assert res is not None
+        return res
 
 
 class PairingSubmitOut(BaseModel):
@@ -152,6 +178,13 @@ class TaskCreate(BaseModel):
     priority: Literal["low", "medium", "high"] = "medium"
     due_at: datetime | None = None
 
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, v: str) -> str:
+        res = _strip_non_empty(v)
+        assert res is not None
+        return res
+
 
 class TaskUpdate(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=200)
@@ -159,6 +192,11 @@ class TaskUpdate(BaseModel):
     completed: bool | None = None
     priority: Literal["low", "medium", "high"] | None = None
     due_at: datetime | None = None
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, v: str | None) -> str | None:
+        return _strip_non_empty(v)
 
 
 class TaskOut(BaseModel):
@@ -176,16 +214,28 @@ class TaskOut(BaseModel):
 
 class AlarmCreate(BaseModel):
     label: str = Field(min_length=1, max_length=120)
-    time_hhmm: str = Field(pattern=r"^\d{2}:\d{2}$")
+    time_hhmm: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     repeat_days: str = ""
     enabled: bool = True
+
+    @field_validator("label")
+    @classmethod
+    def _validate_label(cls, v: str) -> str:
+        res = _strip_non_empty(v)
+        assert res is not None
+        return res
 
 
 class AlarmUpdate(BaseModel):
     label: str | None = Field(default=None, min_length=1, max_length=120)
-    time_hhmm: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
+    time_hhmm: str | None = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     repeat_days: str | None = None
     enabled: bool | None = None
+
+    @field_validator("label")
+    @classmethod
+    def _validate_label(cls, v: str | None) -> str | None:
+        return _strip_non_empty(v)
 
 
 class AlarmOut(BaseModel):
@@ -204,11 +254,23 @@ class ReminderCreate(BaseModel):
     title: str = Field(min_length=1, max_length=1000)
     remind_at: datetime
 
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, v: str) -> str:
+        res = _strip_non_empty(v)
+        assert res is not None
+        return res
+
 
 class ReminderUpdate(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=1000)
     remind_at: datetime | None = None
     completed: bool | None = None
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, v: str | None) -> str | None:
+        return _strip_non_empty(v)
 
 
 class ReminderOut(BaseModel):
@@ -229,6 +291,13 @@ class WeatherUploadIn(BaseModel):
     humidity_percent: int | None = Field(default=None, ge=0, le=100)
     wind_kph: float | None = Field(default=None, ge=0)
     icon_code: str | None = None
+
+    @field_validator("location_name", "condition")
+    @classmethod
+    def _validate_non_empty(cls, v: str) -> str:
+        res = _strip_non_empty(v)
+        assert res is not None
+        return res
 
 
 class WeatherOut(BaseModel):
@@ -285,6 +354,7 @@ class DisplayStateSnapshot(BaseModel):
     analytics_today: dict[str, Any]
     camera_connected: bool
     camera_fps: float
+    desk_timer: dict[str, Any] | None = None
 
 
 class WebSocketEvent(BaseModel):

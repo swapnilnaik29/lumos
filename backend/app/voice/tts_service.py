@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import audioop
 import base64
 import io
 import logging
@@ -11,6 +10,7 @@ import wave
 from typing import Any
 
 import httpx
+import numpy as np
 
 from app.core.config import get_settings
 
@@ -37,14 +37,33 @@ def _compute_wav_amplitude_envelope(wav_bytes: bytes, slices: int = 12) -> list[
             sampwidth = wf.getsampwidth()
         if not frames or sampwidth not in (1, 2, 4):
             return [0.45]
-        chunk_size = max(sampwidth, len(frames) // max(1, slices))
+
+        # Decode PCM samples without stdlib audioop (removed in Python 3.13)
+        usable_len = len(frames) - (len(frames) % sampwidth)
+        if usable_len <= 0:
+            return [0.45]
+        raw = frames[:usable_len]
+        if sampwidth == 1:
+            samples = np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0
+            scale = 36.0
+        elif sampwidth == 2:
+            samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
+            scale = 9000.0
+        else:
+            samples = np.frombuffer(raw, dtype=np.int32).astype(np.float32)
+            scale = 9000.0 * 65536.0
+
+        if samples.size == 0:
+            return [0.45]
+
+        step = max(1, samples.size // max(1, slices))
         levels: list[float] = []
-        for idx in range(0, len(frames), chunk_size):
-            chunk = frames[idx : idx + chunk_size]
-            if len(chunk) < sampwidth:
+        for idx in range(0, samples.size, step):
+            chunk = samples[idx : idx + step]
+            if chunk.size == 0:
                 continue
-            rms = audioop.rms(chunk, sampwidth)
-            norm = min(1.0, rms / 9000.0)
+            rms = float(np.sqrt(np.mean(np.square(chunk))))
+            norm = min(1.0, rms / scale)
             levels.append(round(norm, 2))
         return levels[:slices] or [0.45]
     except Exception:
@@ -55,10 +74,17 @@ class SarvamTTSService:
     """Async client for Sarvam Bulbul v4 Flash TTS."""
 
     def __init__(self) -> None:
-        self._client = httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=5.0))
+        self._client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=5.0))
+        return self._client
 
     async def close(self) -> None:
-        await self._client.aclose()
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
 
     async def synthesize(self, text: str, language_code: str | None = None) -> dict[str, Any]:
         """Convert response text into base64 WAV audio via Sarvam Bulbul v4 Flash."""
@@ -82,7 +108,7 @@ class SarvamTTSService:
             "enable_preprocessing": True,
         }
 
-        resp = await self._client.post(SARVAM_TTS_URL, headers=headers, json=payload)
+        resp = await self._get_client().post(SARVAM_TTS_URL, headers=headers, json=payload)
         if resp.status_code >= 400:
             logger.error("Sarvam TTS failed status=%s body=%s", resp.status_code, resp.text[:300])
             resp.raise_for_status()

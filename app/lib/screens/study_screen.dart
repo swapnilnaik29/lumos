@@ -17,7 +17,23 @@ class _StudyScreenState extends State<StudyScreen> {
   final _shortBreakCtrl = TextEditingController(text: '5');
   final _longBreakCtrl = TextEditingController(text: '15');
   final _cyclesCtrl = TextEditingController(text: '4');
-  final bool _busy = false;
+  bool _busy = false;
+
+  Future<void> _runSessionAction(Future<void> Function() action) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      await action();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Session action failed: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
 
   @override
   void dispose() {
@@ -229,7 +245,7 @@ class _StudyScreenState extends State<StudyScreen> {
                             foregroundColor: LumosTheme.white,
                             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
                           ),
-                          onPressed: _busy ? null : widget.api.stopSession,
+                          onPressed: _busy ? null : () => _runSessionAction(widget.api.stopSession),
                           icon: Icon(Icons.stop_rounded),
                           label: Text('Stop Study Session'),
                         ),
@@ -254,7 +270,9 @@ class _StudyScreenState extends State<StudyScreen> {
                           ),
                           onPressed: _busy
                               ? null
-                              : () => widget.api.startSession(sessionType: 'simple'),
+                              : () => _runSessionAction(
+                                    () => widget.api.startSession(sessionType: 'simple'),
+                                  ),
                           icon: Icon(Icons.play_arrow_rounded),
                           label: Text('Start Simple Study'),
                         ),
@@ -311,12 +329,14 @@ class _StudyScreenState extends State<StudyScreen> {
                           ),
                           onPressed: _busy
                               ? null
-                              : () => widget.api.startSession(
-                                    sessionType: 'pomodoro',
-                                    studyMinutes: int.tryParse(_studyMinCtrl.text) ?? 25,
-                                    shortBreakMinutes: int.tryParse(_shortBreakCtrl.text) ?? 5,
-                                    longBreakMinutes: int.tryParse(_longBreakCtrl.text) ?? 15,
-                                    cyclesBeforeLongBreak: int.tryParse(_cyclesCtrl.text) ?? 4,
+                              : () => _runSessionAction(
+                                    () => widget.api.startSession(
+                                      sessionType: 'pomodoro',
+                                      studyMinutes: int.tryParse(_studyMinCtrl.text) ?? 25,
+                                      shortBreakMinutes: int.tryParse(_shortBreakCtrl.text) ?? 5,
+                                      longBreakMinutes: int.tryParse(_longBreakCtrl.text) ?? 15,
+                                      cyclesBeforeLongBreak: int.tryParse(_cyclesCtrl.text) ?? 4,
+                                    ),
                                   ),
                           icon: Icon(Icons.timer_outlined),
                           label: Text('Start Pomodoro'),

@@ -83,6 +83,16 @@ class ConversationService:
             self._client_url = settings.sarvam_base_url
         return self._client
 
+    async def close(self) -> None:
+        if self._client is not None:
+            try:
+                await self._client.close()
+            except Exception:
+                pass
+            self._client = None
+            self._client_key = ""
+            self._client_url = ""
+
     async def generate_reply(
         self,
         user_text: str,
@@ -115,6 +125,9 @@ class ConversationService:
                 temperature=0.4,
                 max_tokens=220,
             )
+            if not completion.choices:
+                reply_text = "Sorry, I did not get a response just now. Could you repeat that?"
+                break
             choice = completion.choices[0].message
             tool_calls = getattr(choice, "tool_calls", None) or []
 

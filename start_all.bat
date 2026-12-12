@@ -30,12 +30,13 @@ echo.
 echo All laptop services launched:
 echo   - Backend API (Local): http://127.0.0.1:8000/api/health
 echo   - Backend API (LAN):   http://%LAN_IP%:8000/api/health
+echo   - Camera TCP Stream:   %LAN_IP%:8002 (and UDP :8001 / HTTP /api/v1/camera/frame)
 echo   - Admin (Local):       http://127.0.0.1:8080
 echo   - Admin (LAN):         http://%LAN_IP%:8080
 echo   - Pygame Display:      480x320 window
 echo   - Camera Stream:       Laptop webcam publisher
 echo.
-echo If LAN devices cannot reach port 8000/8080, run scripts\allow_lan_firewall.bat once.
+echo If LAN devices cannot reach ports 8000/8001/8002/8080, run scripts\allow_lan_firewall.bat once.
 echo To launch the Flutter mobile app against LAN:
 echo   cd app ^&^& flutter run --dart-define=LUMOS_BACKEND_URL=http://%LAN_IP%:8000
 echo.

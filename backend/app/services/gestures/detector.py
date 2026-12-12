@@ -197,6 +197,8 @@ class GestureDetector:
             self._fist_triggered_for_hold = False
             self._phone_started_mono = None
             self._phone_triggered_for_hold = False
+            self._nice_started_mono = None
+            self._nice_triggered_for_hold = False
             return None
 
         pose = self._classify_hand_pose(hand_landmarks)
@@ -206,6 +208,8 @@ class GestureDetector:
             self._reset_palm()
             self._phone_started_mono = None
             self._phone_triggered_for_hold = False
+            self._nice_started_mono = None
+            self._nice_triggered_for_hold = False
             if self._fist_started_mono is None:
                 self._fist_started_mono = now
                 self._fist_triggered_for_hold = False
@@ -226,6 +230,8 @@ class GestureDetector:
         # 2. Hand phone / shaka -> Cool 😎🤙 animation (0.5s dwell, 0.5s cooldown)
         if pose == "hand_phone":
             self._reset_palm()
+            self._nice_started_mono = None
+            self._nice_triggered_for_hold = False
             if self._phone_started_mono is None:
                 self._phone_started_mono = now
                 self._phone_triggered_for_hold = False

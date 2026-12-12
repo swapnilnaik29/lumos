@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import logging
-from mcp.server.mcpserver import MCPServer
+try:
+    from mcp.server.mcpserver import MCPServer
+except ImportError:  # pragma: no cover - compatibility with mcp 1.x
+    from mcp.server.fastmcp import FastMCP as MCPServer
 
 from app.mcp.tool_registry import TOOL_FUNCTIONS
 

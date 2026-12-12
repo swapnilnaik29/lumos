@@ -2,6 +2,8 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 class AppConfig {
+  static const int defaultBackendPort = 8000;
+
   static const String _envBackendUrl = String.fromEnvironment(
     'LUMOS_BACKEND_URL',
     defaultValue: '',
@@ -11,7 +13,7 @@ class AppConfig {
     if (_envBackendUrl.isNotEmpty) {
       return _envBackendUrl;
     }
-    return 'http://10.183.224.94:8000';
+    return 'http://127.0.0.1:$defaultBackendPort';
   }
 
   /// Detect the active Wi-Fi IPv4 address of the device running the app.
@@ -47,7 +49,7 @@ class AppConfig {
     if (_envBackendUrl.isNotEmpty) return _envBackendUrl;
     final ip = await detectDeviceWifiIp();
     if (ip != null && ip.isNotEmpty) {
-      return 'http://$ip:8000';
+      return 'http://$ip:$defaultBackendPort';
     }
     return defaultBackendUrl;
   }

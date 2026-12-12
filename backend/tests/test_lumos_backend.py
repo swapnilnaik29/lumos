@@ -395,3 +395,88 @@ def test_ui_theme_sync_and_camera_latest_jpeg(client: TestClient) -> None:
     jpg_resp = client.get("/api/v1/camera/latest.jpg")
     assert jpg_resp.status_code == 200
     assert jpg_resp.headers["content-type"] == "image/jpeg"
+
+
+def test_input_validation_and_canonical_ports(client: TestClient) -> None:
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    assert settings.port == 8000
+    assert settings.camera_udp_port == 8001
+    assert settings.camera_stream_port == 8002
+    assert settings.camera_rotate_180 == "esp32"
+
+    # Whitespace-only values rejected with 422
+    assert client.put("/api/profile", json={"name": "   "}).status_code == 422
+    assert client.post("/api/tasks", json={"title": "   "}).status_code == 422
+    assert client.post("/api/alarms", json={"label": "   ", "time_hhmm": "07:00"}).status_code == 422
+
+    # Invalid 24-hour alarm time rejected
+    assert client.post("/api/alarms", json={"label": "Bad", "time_hhmm": "25:99"}).status_code == 422
+
+    # Non-positive countdown timer rejected
+    assert client.post("/api/v1/desk-timer/timer/start", json={"duration_seconds": 0}).status_code == 422
+    assert client.post("/api/v1/desk-timer/timer/start", json={"duration_seconds": -5}).status_code == 422
+
+    # Booleans rejected on /swipe
+    assert client.post("/swipe", json={"value": True}).status_code == 400
+    assert client.post("/swipe", json={"value": False}).status_code == 400
+
+
+def test_websocket_admin_and_display_snapshots(client: TestClient) -> None:
+    with client.websocket_connect("/ws/admin") as ws_admin:
+        first = ws_admin.receive_json()
+        assert first["event_type"] == "devices_snapshot"
+        assert "devices" in first["payload"]
+
+        ws_admin.send_json({"action": "request_snapshot"})
+        second = ws_admin.receive_json()
+        assert second["event_type"] == "devices_snapshot"
+        assert "devices" in second["payload"]
+
+        ws_admin.send_json({"action": "ping"})
+        pong = ws_admin.receive_json()
+        assert pong["event_type"] == "pong"
+
+    with client.websocket_connect("/ws/display") as ws_disp:
+        snap = ws_disp.receive_json()
+        assert snap["event_type"] == "state_snapshot"
+        assert "desk_timer" in snap["payload"]
+
+
+def test_session_engine_recovers_after_interval_rows_deleted(db_session) -> None:
+    from app.models.models import PostureEvent, PresenceInterval
+
+    eng = SessionFocusEngine()
+    eng.process_vision_observation(
+        db=db_session,
+        present=True,
+        posture_state="correct",
+        posture_reason=None,
+        posture_quality=0.9,
+        attention_state="unknown",
+        attention_reason=None,
+        inference_ms=5.0,
+    )
+    assert db_session.query(PresenceInterval).count() == 1
+    assert db_session.query(PostureEvent).count() == 1
+
+    # Simulate DELETE /api/sessions clearing normal-mode intervals
+    db_session.query(PresenceInterval).delete()
+    db_session.query(PostureEvent).delete()
+    db_session.commit()
+
+    # Force a flush cycle; engine must recreate deleted interval rows instead of silently returning
+    eng._last_db_commit_at = None
+    eng.process_vision_observation(
+        db=db_session,
+        present=True,
+        posture_state="correct",
+        posture_reason=None,
+        posture_quality=0.9,
+        attention_state="unknown",
+        attention_reason=None,
+        inference_ms=5.0,
+    )
+    assert db_session.query(PresenceInterval).count() == 1
+    assert db_session.query(PostureEvent).count() == 1

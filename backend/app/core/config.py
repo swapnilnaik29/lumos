@@ -21,7 +21,10 @@ class Settings(BaseSettings):
     env: str = "development"
     host: str = "0.0.0.0"
     port: int = 8000
+    camera_udp_port: int = 8001
     camera_stream_port: int = 8002
+    enable_udp_camera: bool = True
+    camera_rotate_180: str = "esp32"  # "esp32" | "all" | "none"
     log_level: str = "INFO"
 
     database_url: str = "sqlite:///./lumos.db"
@@ -145,7 +148,7 @@ class Settings(BaseSettings):
         if not self.deepseek_model.strip():
             warnings.append("DEEPSEEK_MODEL is empty; expected e.g. deepseekv4.1-flash-1017.")
         if not self.sarvam_tts_speaker.strip():
-            warnings.append("SARVAM_TTS_SPEAKER is empty; expected e.g. shubh_enhi_ads.")
+            warnings.append("SARVAM_TTS_SPEAKER is empty; expected e.g. ishita_enhi_companion.")
         for w in warnings:
             logger.warning("Config validation: %s", w)
         return warnings

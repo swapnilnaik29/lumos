@@ -25,12 +25,14 @@ echo.
 echo LUMOS Backend + Admin launched:
 echo   - Backend API (Local): http://127.0.0.1:8000/api/health
 echo   - Backend API (LAN):   http://%LAN_IP%:8000/api/health
-echo   - Camera Endpoint:     http://%LAN_IP%:8000/api/v1/camera/frame
+echo   - Camera HTTP Frame:   http://%LAN_IP%:8000/api/v1/camera/frame
+echo   - Camera TCP Stream:   %LAN_IP%:8002 (ESP32-CAM high-speed TCP)
+echo   - Camera UDP Stream:   %LAN_IP%:8001 (optional ESP32-CAM UDP)
 echo   - Swipe Endpoint:      http://%LAN_IP%:8000/swipe
 echo   - Admin (Local):       http://127.0.0.1:8080
 echo   - Admin (LAN):         http://%LAN_IP%:8080
 echo.
-echo Configure ESP32-CAM BACKEND_HOST and Raspberry Pi Pygame backend URL to: %LAN_IP%
-echo If LAN devices cannot reach port 8000/8080, run scripts\allow_lan_firewall.bat once.
+echo Configure ESP32-CAM BACKEND_IP (port 8002) and Raspberry Pi LUMOS_BACKEND_URL (http://%LAN_IP%:8000) to: %LAN_IP%
+echo If LAN devices cannot reach ports 8000/8001/8002/8080, run scripts\allow_lan_firewall.bat once.
 echo.
 endlocal

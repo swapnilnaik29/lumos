@@ -56,6 +56,7 @@ class SessionFocusEngine:
 
         self._open_attention_event_id: int | None = None
         self._last_attention_key: tuple[str, str | None] | None = None
+        self._last_db_commit_at: datetime | None = None
 
         # Latest vision snapshot (in-memory for fast state reads)
         self.latest_presence: bool = False
@@ -153,9 +154,12 @@ class SessionFocusEngine:
             self._focus_active = False
             self._pause_reason = "awaiting_focus_conditions"
             self._open_focus_interval_id = None
+            self._manual_paused = False
+            self._paused_at = None
 
             self._open_focus_interval(db, session.id, is_valid=False, pause_reason=self._pause_reason, now=now)
             db.commit()
+            self._last_db_commit_at = now
             db.refresh(session)
             logger.info("Started %s study session id=%s", session_type, session.id)
             return session
@@ -261,8 +265,6 @@ class SessionFocusEngine:
         """
         with self._lock:
             now = self._utcnow()
-            mode_changed = self._tick_locked(db, now)
-
             eff_posture = self.get_effective_posture_enabled(db)
             eff_attention = self._mode == "study"
 
@@ -274,6 +276,57 @@ class SessionFocusEngine:
             self.latest_attention_reason = attention_reason if eff_attention else "attention_disabled"
             self.latest_inference_ms = round(inference_ms, 2)
             self.latest_vision_updated_at = now
+
+            due_periodic_flush = (
+                self._last_db_commit_at is None
+                or (now - self._last_db_commit_at).total_seconds() >= 1.0
+            )
+            phase_due = (
+                self._active_session_id is not None
+                and not self._manual_paused
+                and self._phase_started_at is not None
+                and self._phase_planned_seconds is not None
+                and (now - self._as_utc(self._phase_started_at)).total_seconds()
+                >= self._phase_planned_seconds
+            )
+
+            # Determine whether any observation key changed before committing
+            presence_changed = (self._mode, present) != self._last_presence_key or self._open_presence_interval_id is None
+            posture_changed = (
+                ((self._mode, posture_state, posture_reason) != self._last_posture_key or self._open_posture_event_id is None)
+                if eff_posture
+                else (self._open_posture_event_id is not None)
+            )
+            attention_changed = (
+                ((attention_state, attention_reason) != self._last_attention_key or self._open_attention_event_id is None)
+                if eff_attention
+                else (self._open_attention_event_id is not None)
+            )
+            focus_would_change = self._would_focus_gate_change_locked()
+
+            should_persist = (
+                due_periodic_flush
+                or phase_due
+                or presence_changed
+                or posture_changed
+                or attention_changed
+                or focus_would_change
+            )
+
+            if not should_persist:
+                return {"mode_changed": False, "focus_changed": False}
+
+            mode_changed = self._tick_locked(db, now)
+
+            # Recompute effective flags in case Pomodoro phase transitioned
+            if mode_changed:
+                eff_posture = self.get_effective_posture_enabled(db)
+                eff_attention = self._mode == "study"
+                self.latest_posture_state = posture_state if eff_posture else "unknown"
+                self.latest_posture_reason = posture_reason if eff_posture else "posture_disabled"
+                self.latest_posture_quality = posture_quality if eff_posture else 0.0
+                self.latest_attention_state = attention_state if eff_attention else "unknown"
+                self.latest_attention_reason = attention_reason if eff_attention else "attention_disabled"
 
             # Persist presence interval transitions (Normal presence tracked separately!)
             self._update_presence_interval(db, present, now)
@@ -294,6 +347,7 @@ class SessionFocusEngine:
             focus_changed = self._evaluate_focus_gate_locked(db, now)
 
             db.commit()
+            self._last_db_commit_at = now
             return {"mode_changed": mode_changed, "focus_changed": focus_changed}
 
     def tick(self, db: Session) -> bool:
@@ -314,7 +368,21 @@ class SessionFocusEngine:
 
         session = db.get(StudySession, self._active_session_id)
         if session is None:
-            return False
+            # Active session row disappeared (e.g., DB reset) — cleanly reset in-memory state
+            self._mode = "normal"
+            self._active_session_id = None
+            self._current_segment_id = None
+            self._current_phase = None
+            self._current_cycle = 0
+            self._phase_started_at = None
+            self._phase_planned_seconds = None
+            self._last_tick_at = None
+            self._focus_active = False
+            self._pause_reason = None
+            self._open_focus_interval_id = None
+            self._manual_paused = False
+            self._paused_at = None
+            return True
 
         if self._mode == "study":
             session.elapsed_seconds += dt
@@ -387,6 +455,7 @@ class SessionFocusEngine:
             self._current_phase = "study"
             self._phase_started_at = now
             self._phase_planned_seconds = planned
+            self._pause_reason = "awaiting_focus_conditions"
 
             new_seg = SessionSegment(
                 session_id=session.id,
@@ -400,6 +469,30 @@ class SessionFocusEngine:
             self._current_segment_id = new_seg.id
             logger.info("Pomodoro session=%s returned to study cycle=%s", session.id, self._current_cycle)
 
+    def _compute_focus_reason_locked(self) -> str | None:
+        if not self.latest_presence:
+            return "person_absent"
+        if self.latest_attention_state != "attentive":
+            return (
+                f"inattentive:{self.latest_attention_reason}"
+                if self.latest_attention_state == "inattentive" and self.latest_attention_reason
+                else f"attention_{self.latest_attention_state}"
+            )
+        if self.latest_posture_state != "correct":
+            return (
+                f"posture_{self.latest_posture_state}:{self.latest_posture_reason}"
+                if self.latest_posture_reason
+                else f"posture_{self.latest_posture_state}"
+            )
+        return None
+
+    def _would_focus_gate_change_locked(self) -> bool:
+        if self._active_session_id is None or self._mode != "study" or self._manual_paused:
+            return self._focus_active
+        reason = self._compute_focus_reason_locked()
+        new_focus = reason is None
+        return new_focus != self._focus_active or (not new_focus and reason != self._pause_reason)
+
     def _evaluate_focus_gate_locked(self, db: Session, now: datetime) -> bool:
         if self._active_session_id is None or self._mode != "study" or self._manual_paused:
             if self._focus_active:
@@ -412,21 +505,7 @@ class SessionFocusEngine:
 
         # Four mandatory conditions:
         # Study phase active AND person present AND attentive AND posture correct
-        reason: str | None = None
-        if not self.latest_presence:
-            reason = "person_absent"
-        elif self.latest_attention_state != "attentive":
-            reason = (
-                f"inattentive:{self.latest_attention_reason}"
-                if self.latest_attention_state == "inattentive" and self.latest_attention_reason
-                else f"attention_{self.latest_attention_state}"
-            )
-        elif self.latest_posture_state != "correct":
-            reason = (
-                f"posture_{self.latest_posture_state}:{self.latest_posture_reason}"
-                if self.latest_posture_reason
-                else f"posture_{self.latest_posture_state}"
-            )
+        reason = self._compute_focus_reason_locked()
 
         new_focus = reason is None
         if new_focus != self._focus_active or (not new_focus and reason != self._pause_reason):
@@ -479,7 +558,8 @@ class SessionFocusEngine:
                 interval.duration_seconds = max(
                     0.0, (now - self._as_utc(interval.started_at)).total_seconds()
                 )
-            return
+                return
+            self._open_presence_interval_id = None
 
         if self._open_presence_interval_id is not None:
             prev = db.get(PresenceInterval, self._open_presence_interval_id)
@@ -516,7 +596,8 @@ class SessionFocusEngine:
                 ev.duration_seconds = max(
                     0.0, (now - self._as_utc(ev.started_at)).total_seconds()
                 )
-            return
+                return
+            self._open_posture_event_id = None
 
         self._close_open_posture_event(db, now)
         ev = PostureEvent(
@@ -554,7 +635,8 @@ class SessionFocusEngine:
                 ev.duration_seconds = max(
                     0.0, (now - self._as_utc(ev.started_at)).total_seconds()
                 )
-            return
+                return
+            self._open_attention_event_id = None
 
         self._close_open_attention_event(db, now)
         ev = AttentionEvent(

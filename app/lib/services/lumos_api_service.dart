@@ -14,6 +14,18 @@ class LumosApiService extends ChangeNotifier {
   static const _prefKeyAnalyticsSummary = 'lumos_cached_analytics_summary';
   static const _prefKeyAnalyticsHistory = 'lumos_cached_analytics_history';
   static const _prefKeyAnalyticsUpdatedAt = 'lumos_cached_analytics_at';
+  static const _requestTimeout = Duration(seconds: 6);
+  static const _snapshotEventTypes = <String>{
+    'state_snapshot',
+    'desk_timer_updated',
+    'alarms_updated',
+    'reminders_updated',
+    'tasks_updated',
+    'session_started',
+    'session_stopped',
+    'session_paused',
+    'session_resumed',
+  };
 
   String _baseUrl = AppConfig.defaultBackendUrl;
   String get baseUrl => _baseUrl;
@@ -65,6 +77,10 @@ class LumosApiService extends ChangeNotifier {
           }
         }
       }
+      if (!ok && _baseUrl != AppConfig.defaultBackendUrl) {
+        _baseUrl = AppConfig.defaultBackendUrl;
+        ok = await fetchSnapshot();
+      }
     }
     await _connectWebSocket();
     syncWeatherFromPhone();
@@ -77,8 +93,9 @@ class LumosApiService extends ChangeNotifier {
     final parts = wifiIp.split('.');
     if (parts.length != 4) return null;
     final prefix = '${parts[0]}.${parts[1]}.${parts[2]}';
+    const port = AppConfig.defaultBackendPort;
 
-    // Probe port 8000 across the Wi-Fi /24 subnet in fast batches
+    // Probe backend port across the Wi-Fi /24 subnet in fast batches and verify /api/health
     for (var start = 1; start <= 254; start += 32) {
       final end = (start + 31).clamp(1, 254);
       final futures = <Future<String?>>[];
@@ -88,11 +105,22 @@ class LumosApiService extends ChangeNotifier {
           try {
             final sock = await Socket.connect(
               candidate,
-              8000,
+              port,
               timeout: const Duration(milliseconds: 280),
             );
             sock.destroy();
-            return 'http://$candidate:8000';
+            final candidateUrl = 'http://$candidate:$port';
+            final healthResp = await http
+                .get(Uri.parse('$candidateUrl/api/health'))
+                .timeout(const Duration(milliseconds: 600));
+            if (healthResp.statusCode == 200) {
+              final decoded = jsonDecode(healthResp.body);
+              if (decoded is Map<String, dynamic> &&
+                  decoded.containsKey('camera_connected')) {
+                return candidateUrl;
+              }
+            }
+            return null;
           } catch (_) {
             return null;
           }
@@ -171,7 +199,7 @@ class LumosApiService extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_prefKeyUrl, _baseUrl);
     _disconnectWs();
-    _connectWebSocket();
+    await _connectWebSocket();
     notifyListeners();
     return ok;
   }
@@ -199,21 +227,34 @@ class LumosApiService extends ChangeNotifier {
       _wsSub = ch.stream.listen(
         (raw) {
           _connected = true;
-          final msg = jsonDecode(raw as String) as Map<String, dynamic>;
-          if (msg['event_type'] == 'state_snapshot') {
-            _snapshot = msg['payload'] as Map<String, dynamic>;
+          if (raw is! String) return;
+          Map<String, dynamic> msg;
+          try {
+            final decoded = jsonDecode(raw);
+            if (decoded is! Map<String, dynamic>) return;
+            msg = decoded;
+          } catch (_) {
+            return;
+          }
+          final eventType = msg['event_type'] as String?;
+          final payload = msg['payload'];
+          if (eventType != null &&
+              _snapshotEventTypes.contains(eventType) &&
+              payload is Map<String, dynamic>) {
+            _snapshot = payload;
             if (_snapshot?['ui_theme'] is String) {
               _localTheme = _snapshot!['ui_theme'] as String;
             }
             notifyListeners();
-          } else if (msg['event_type'] == 'theme_updated') {
-            final t = (msg['payload'] as Map<String, dynamic>?)?['ui_theme'] as String?;
+          } else if (eventType == 'theme_updated' &&
+              payload is Map<String, dynamic>) {
+            final t = payload['ui_theme'] as String?;
             if (t != null) {
               _localTheme = t;
               notifyListeners();
             }
-          } else if (msg['event_type'] == 'pairing_completed' ||
-              msg['event_type'] == 'pairing_reset') {
+          } else if (eventType == 'pairing_completed' ||
+              eventType == 'pairing_reset') {
             fetchSnapshot();
           }
         },
@@ -242,6 +283,8 @@ class LumosApiService extends ChangeNotifier {
   }
 
   void _disconnectWs() {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
     _wsSub?.cancel();
     _wsSub = null;
     _channel?.sink.close();
@@ -264,6 +307,9 @@ class LumosApiService extends ChangeNotifier {
           .timeout(const Duration(seconds: 4));
       if (resp.statusCode == 200) {
         _snapshot = jsonDecode(resp.body) as Map<String, dynamic>;
+        if (_snapshot?['ui_theme'] is String) {
+          _localTheme = _snapshot!['ui_theme'] as String;
+        }
         _connected = true;
         notifyListeners();
         return true;
@@ -276,9 +322,9 @@ class LumosApiService extends ChangeNotifier {
   }
 
   Future<Map<String, dynamic>> fetchPairingQr() async {
-    final resp = await http.get(_uri('/api/device/pairing/qr'));
+    final resp = await http.get(_uri('/api/device/pairing/qr')).timeout(_requestTimeout);
     if (resp.statusCode != 200) {
-      throw Exception('Failed to fetch pairing QR');
+      throw Exception('Failed to fetch pairing QR (${resp.statusCode})');
     }
     return jsonDecode(resp.body) as Map<String, dynamic>;
   }
@@ -288,15 +334,17 @@ class LumosApiService extends ChangeNotifier {
     required String pairingToken,
     required String userName,
   }) async {
-    final resp = await http.post(
-      _uri('/api/device/pair'),
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({
-        'device_id': deviceId,
-        'pairing_token': pairingToken,
-        'user_name': userName,
-      }),
-    );
+    final resp = await http
+        .post(
+          _uri('/api/device/pair'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({
+            'device_id': deviceId,
+            'pairing_token': pairingToken,
+            'user_name': userName,
+          }),
+        )
+        .timeout(_requestTimeout);
     if (resp.statusCode != 200) {
       throw Exception('Pairing failed: ${resp.body}');
     }
@@ -304,9 +352,9 @@ class LumosApiService extends ChangeNotifier {
   }
 
   Future<UserProfile> getProfile() async {
-    final resp = await http.get(_uri('/api/profile'));
+    final resp = await http.get(_uri('/api/profile')).timeout(_requestTimeout);
     if (resp.statusCode != 200) {
-      throw Exception('Failed to load profile');
+      throw Exception('Failed to load profile (${resp.statusCode})');
     }
     return UserProfile.fromJson(jsonDecode(resp.body) as Map<String, dynamic>);
   }
@@ -326,13 +374,15 @@ class LumosApiService extends ChangeNotifier {
       _localTheme = uiTheme;
       notifyListeners();
     }
-    final resp = await http.put(
-      _uri('/api/profile'),
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode(body),
-    );
+    final resp = await http
+        .put(
+          _uri('/api/profile'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode(body),
+        )
+        .timeout(_requestTimeout);
     if (resp.statusCode != 200) {
-      throw Exception('Failed to update profile');
+      throw Exception('Failed to update profile (${resp.statusCode})');
     }
     await fetchSnapshot();
     return UserProfile.fromJson(jsonDecode(resp.body) as Map<String, dynamic>);
@@ -345,46 +395,48 @@ class LumosApiService extends ChangeNotifier {
     int? longBreakMinutes,
     int? cyclesBeforeLongBreak,
   }) async {
-    final resp = await http.post(
-      _uri('/api/sessions/start'),
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({
-        'session_type': sessionType,
-        if (studyMinutes != null) 'pomodoro_study_minutes': studyMinutes,
-        if (shortBreakMinutes != null)
-          'pomodoro_short_break_minutes': shortBreakMinutes,
-        if (longBreakMinutes != null)
-          'pomodoro_long_break_minutes': longBreakMinutes,
-        if (cyclesBeforeLongBreak != null)
-          'pomodoro_cycles_before_long_break': cyclesBeforeLongBreak,
-      }),
-    );
+    final resp = await http
+        .post(
+          _uri('/api/sessions/start'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({
+            'session_type': sessionType,
+            if (studyMinutes != null) 'pomodoro_study_minutes': studyMinutes,
+            if (shortBreakMinutes != null)
+              'pomodoro_short_break_minutes': shortBreakMinutes,
+            if (longBreakMinutes != null)
+              'pomodoro_long_break_minutes': longBreakMinutes,
+            if (cyclesBeforeLongBreak != null)
+              'pomodoro_cycles_before_long_break': cyclesBeforeLongBreak,
+          }),
+        )
+        .timeout(_requestTimeout);
     if (resp.statusCode != 200) {
-      throw Exception('Failed to start session');
+      throw Exception('Failed to start session (${resp.statusCode})');
     }
     await fetchSnapshot();
   }
 
   Future<void> stopSession() async {
-    final resp = await http.post(_uri('/api/sessions/stop'));
+    final resp = await http.post(_uri('/api/sessions/stop')).timeout(_requestTimeout);
     if (resp.statusCode != 200) {
-      throw Exception('Failed to stop session');
+      throw Exception('Failed to stop session (${resp.statusCode})');
     }
     await fetchSnapshot();
   }
 
   Future<void> deleteSession(int id) async {
-    final resp = await http.delete(_uri('/api/sessions/$id'));
+    final resp = await http.delete(_uri('/api/sessions/$id')).timeout(_requestTimeout);
     if (resp.statusCode != 200) {
-      throw Exception('Failed to delete session');
+      throw Exception('Failed to delete session (${resp.statusCode})');
     }
     await fetchSnapshot();
   }
 
   Future<void> clearSessionHistory() async {
-    final resp = await http.delete(_uri('/api/sessions'));
+    final resp = await http.delete(_uri('/api/sessions')).timeout(_requestTimeout);
     if (resp.statusCode != 200) {
-      throw Exception('Failed to clear session history');
+      throw Exception('Failed to clear session history (${resp.statusCode})');
     }
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_prefKeyAnalyticsHistory);
@@ -457,26 +509,34 @@ class LumosApiService extends ChangeNotifier {
     String priority = 'medium',
     DateTime? dueAt,
   }) async {
-    final resp = await http.post(
-      _uri('/api/tasks'),
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({
-        'title': title,
-        'priority': priority,
-        if (dueAt != null) 'due_at': dueAt.toUtc().toIso8601String(),
-      }),
-    );
-    if (resp.statusCode != 201) throw Exception('Failed to create task');
+    final resp = await http
+        .post(
+          _uri('/api/tasks'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({
+            'title': title,
+            'priority': priority,
+            if (dueAt != null) 'due_at': dueAt.toUtc().toIso8601String(),
+          }),
+        )
+        .timeout(_requestTimeout);
+    if (resp.statusCode != 201) {
+      throw Exception('Failed to create task (${resp.statusCode})');
+    }
     await fetchSnapshot();
   }
 
   Future<void> toggleTask(int id, bool completed) async {
-    final resp = await http.put(
-      _uri('/api/tasks/$id'),
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({'completed': completed}),
-    );
-    if (resp.statusCode != 200) throw Exception('Failed to update task');
+    final resp = await http
+        .put(
+          _uri('/api/tasks/$id'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({'completed': completed}),
+        )
+        .timeout(_requestTimeout);
+    if (resp.statusCode != 200) {
+      throw Exception('Failed to update task (${resp.statusCode})');
+    }
     await fetchSnapshot();
   }
 
@@ -495,50 +555,68 @@ class LumosApiService extends ChangeNotifier {
     } else if (dueAt != null) {
       body['due_at'] = dueAt.toUtc().toIso8601String();
     }
-    final resp = await http.put(
-      _uri('/api/tasks/$id'),
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode(body),
-    );
-    if (resp.statusCode != 200) throw Exception('Failed to update task');
+    final resp = await http
+        .put(
+          _uri('/api/tasks/$id'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode(body),
+        )
+        .timeout(_requestTimeout);
+    if (resp.statusCode != 200) {
+      throw Exception('Failed to update task (${resp.statusCode})');
+    }
     await fetchSnapshot();
   }
 
   // Desk Stopwatch & Timer (Clock tab)
   Future<void> deskTimerAction(String path, {Map<String, dynamic>? body}) async {
-    final resp = await http.post(
-      _uri('/api/v1/desk-timer/$path'),
-      headers: {'Content-Type': 'application/json'},
-      body: body != null ? jsonEncode(body) : null,
-    );
+    final resp = await http
+        .post(
+          _uri('/api/v1/desk-timer/$path'),
+          headers: {'Content-Type': 'application/json'},
+          body: body != null ? jsonEncode(body) : null,
+        )
+        .timeout(_requestTimeout);
     if (resp.statusCode != 200) {
-      throw Exception('Desk timer action failed');
+      throw Exception('Desk timer action failed (${resp.statusCode})');
     }
     await fetchSnapshot();
   }
 
   Future<void> deleteTask(int id) async {
-    await http.delete(_uri('/api/tasks/$id'));
+    final resp = await http.delete(_uri('/api/tasks/$id')).timeout(_requestTimeout);
+    if (resp.statusCode != 200) {
+      throw Exception('Failed to delete task (${resp.statusCode})');
+    }
     await fetchSnapshot();
   }
 
   // Alarms
   Future<void> createAlarm(String label, String timeHhmm) async {
-    final resp = await http.post(
-      _uri('/api/alarms'),
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({'label': label, 'time_hhmm': timeHhmm, 'enabled': true}),
-    );
-    if (resp.statusCode != 201) throw Exception('Failed to create alarm');
+    final resp = await http
+        .post(
+          _uri('/api/alarms'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({'label': label, 'time_hhmm': timeHhmm, 'enabled': true}),
+        )
+        .timeout(_requestTimeout);
+    if (resp.statusCode != 201) {
+      throw Exception('Failed to create alarm (${resp.statusCode})');
+    }
     await fetchSnapshot();
   }
 
   Future<void> toggleAlarm(int id, bool enabled) async {
-    await http.put(
-      _uri('/api/alarms/$id'),
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({'enabled': enabled}),
-    );
+    final resp = await http
+        .put(
+          _uri('/api/alarms/$id'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({'enabled': enabled}),
+        )
+        .timeout(_requestTimeout);
+    if (resp.statusCode != 200) {
+      throw Exception('Failed to update alarm (${resp.statusCode})');
+    }
     await fetchSnapshot();
   }
 
@@ -546,39 +624,56 @@ class LumosApiService extends ChangeNotifier {
     final body = <String, dynamic>{};
     if (label != null) body['label'] = label;
     if (timeHhmm != null) body['time_hhmm'] = timeHhmm;
-    await http.put(
-      _uri('/api/alarms/$id'),
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode(body),
-    );
+    final resp = await http
+        .put(
+          _uri('/api/alarms/$id'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode(body),
+        )
+        .timeout(_requestTimeout);
+    if (resp.statusCode != 200) {
+      throw Exception('Failed to update alarm (${resp.statusCode})');
+    }
     await fetchSnapshot();
   }
 
   Future<void> deleteAlarm(int id) async {
-    await http.delete(_uri('/api/alarms/$id'));
+    final resp = await http.delete(_uri('/api/alarms/$id')).timeout(_requestTimeout);
+    if (resp.statusCode != 200) {
+      throw Exception('Failed to delete alarm (${resp.statusCode})');
+    }
     await fetchSnapshot();
   }
 
   // Reminders
   Future<void> createReminder(String title, DateTime remindAtLocal) async {
-    final resp = await http.post(
-      _uri('/api/reminders'),
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({
-        'title': title,
-        'remind_at': remindAtLocal.toUtc().toIso8601String(),
-      }),
-    );
-    if (resp.statusCode != 201) throw Exception('Failed to create reminder');
+    final resp = await http
+        .post(
+          _uri('/api/reminders'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({
+            'title': title,
+            'remind_at': remindAtLocal.toUtc().toIso8601String(),
+          }),
+        )
+        .timeout(_requestTimeout);
+    if (resp.statusCode != 201) {
+      throw Exception('Failed to create reminder (${resp.statusCode})');
+    }
     await fetchSnapshot();
   }
 
   Future<void> toggleReminder(int id, bool completed) async {
-    await http.put(
-      _uri('/api/reminders/$id'),
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({'completed': completed}),
-    );
+    final resp = await http
+        .put(
+          _uri('/api/reminders/$id'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({'completed': completed}),
+        )
+        .timeout(_requestTimeout);
+    if (resp.statusCode != 200) {
+      throw Exception('Failed to update reminder (${resp.statusCode})');
+    }
     await fetchSnapshot();
   }
 
@@ -588,16 +683,24 @@ class LumosApiService extends ChangeNotifier {
     if (remindAtLocal != null) {
       body['remind_at'] = remindAtLocal.toUtc().toIso8601String();
     }
-    await http.put(
-      _uri('/api/reminders/$id'),
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode(body),
-    );
+    final resp = await http
+        .put(
+          _uri('/api/reminders/$id'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode(body),
+        )
+        .timeout(_requestTimeout);
+    if (resp.statusCode != 200) {
+      throw Exception('Failed to update reminder (${resp.statusCode})');
+    }
     await fetchSnapshot();
   }
 
   Future<void> deleteReminder(int id) async {
-    await http.delete(_uri('/api/reminders/$id'));
+    final resp = await http.delete(_uri('/api/reminders/$id')).timeout(_requestTimeout);
+    if (resp.statusCode != 200) {
+      throw Exception('Failed to delete reminder (${resp.statusCode})');
+    }
     await fetchSnapshot();
   }
 
@@ -607,16 +710,20 @@ class LumosApiService extends ChangeNotifier {
     required double temperatureC,
     required String condition,
   }) async {
-    final resp = await http.put(
-      _uri('/api/weather'),
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({
-        'location_name': locationName,
-        'temperature_c': temperatureC,
-        'condition': condition,
-      }),
-    );
-    if (resp.statusCode != 200) throw Exception('Failed to upload weather');
+    final resp = await http
+        .put(
+          _uri('/api/weather'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({
+            'location_name': locationName,
+            'temperature_c': temperatureC,
+            'condition': condition,
+          }),
+        )
+        .timeout(_requestTimeout);
+    if (resp.statusCode != 200) {
+      throw Exception('Failed to upload weather (${resp.statusCode})');
+    }
     await fetchSnapshot();
   }
 }

@@ -70,12 +70,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SnackBar(content: Text('Name updated')),
         );
       }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not update name: $e')),
+        );
+      }
     } finally {
       if (mounted) setState(() => _saving = false);
     }
   }
 
   Future<void> _togglePosture(bool value) async {
+    final prev = _normalPosture;
     setState(() {
       _normalPosture = value;
       _saving = true;
@@ -88,6 +95,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
           _effectivePosture = updated.effectivePostureEnabled;
           _overrideNote = updated.modeOverrideNote;
         });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _normalPosture = prev);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not update posture setting: $e')),
+        );
       }
     } finally {
       if (mounted) setState(() => _saving = false);

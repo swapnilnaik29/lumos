@@ -90,14 +90,14 @@ def run_inference_benchmark(preferred: str = "auto") -> BenchmarkResult:
     elif preferred == "cuda":
         if cuda_available:
             selected = "cuda"
-            reason = f"{cuda_reason}; YOLO11-Pose uses native PyTorch CUDA"
+            reason = f"{cuda_reason}; CUDA available (MediaPipe Pose/Hands runs on CPU)"
         else:
             selected = "cpu"
             reason = f"CUDA requested but fallback to CPU ({cuda_reason})"
     else:  # auto
         if cuda_available and cuda_ms is not None and cuda_ms <= cpu_ms * 1.5:
             selected = "cuda"
-            reason = f"{cuda_reason}; YOLO11-Pose uses native PyTorch CUDA"
+            reason = f"{cuda_reason}; CUDA available (MediaPipe Pose/Hands runs on CPU)"
         else:
             selected = "cpu"
             reason = f"CPU selected ({cuda_reason})"

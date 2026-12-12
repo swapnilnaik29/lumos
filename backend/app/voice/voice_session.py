@@ -60,8 +60,22 @@ class VoiceSessionManager:
     """Enforces strict half-duplex voice turns and synchronizes Pygame orb state."""
 
     def __init__(self) -> None:
-        self._lock = asyncio.Lock()
+        self._lock: asyncio.Lock | None = None
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
         self._active_session: VoiceSession | None = None
+
+    def _get_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        return self._lock
+
+    @staticmethod
+    def _is_expired(session: VoiceSession) -> bool:
+        timeout = max(5, int(get_settings().conversation_timeout_seconds))
+        age = (datetime.now(timezone.utc) - session.last_activity_at).total_seconds()
+        return age > timeout
 
     async def _set_state(
         self,
@@ -99,14 +113,15 @@ class VoiceSessionManager:
 
     async def start_wake_session(self, device_id: str = "mobile-app") -> VoiceSession:
         """Activate Bumblebee after local wake-word detection on the mobile device."""
-        async with self._lock:
+        async with self._get_lock():
             if self._active_session is not None:
                 self._active_session.cancelled = True
             session = VoiceSession(session_id=str(uuid.uuid4()), device_id=device_id)
             self._active_session = session
             await self._set_state(session, VoiceState.WAKE_DETECTED)
             await asyncio.sleep(0.05)
-            await self._set_state(session, VoiceState.LISTENING)
+            if not session.cancelled and self._active_session is session:
+                await self._set_state(session, VoiceState.LISTENING)
             logger.info("Wake session started id=%s device=%s", session.session_id, device_id)
             return session
 
@@ -120,9 +135,23 @@ class VoiceSessionManager:
         is_raw_pcm: bool = False,
         sample_rate: int = 16000,
     ) -> dict[str, Any]:
-        """Process one complete user utterance in strict half-duplex."""
-        async with self._lock:
+        """Process one complete user utterance in strict half-duplex without holding lock during I/O."""
+        lock = self._get_lock()
+        transcript = (text_override or "").strip()
+        detected_lang: str | None = None
+
+        async with lock:
             session = self._active_session
+            if (
+                session is not None
+                and session.state in {VoiceState.LISTENING, VoiceState.SPEAKING}
+                and self._is_expired(session)
+            ):
+                logger.info("Expiring stale voice session id=%s state=%s", session.session_id, session.state.value)
+                session.cancelled = True
+                self._active_session = None
+                session = None
+
             if session is None or (session_id and session.session_id != session_id):
                 session = VoiceSession(
                     session_id=session_id or str(uuid.uuid4()),
@@ -131,7 +160,7 @@ class VoiceSessionManager:
                 )
                 self._active_session = session
 
-            # Half-duplex guard: do not accept mic audio while THINKING/EXECUTING_TOOL/SPEAKING
+            # Half-duplex guard: do not accept mic audio while PROCESSING_STT/THINKING/EXECUTING_TOOL/SPEAKING
             if session.state in {
                 VoiceState.PROCESSING_STT,
                 VoiceState.THINKING,
@@ -144,9 +173,6 @@ class VoiceSessionManager:
                     "session_id": session.session_id,
                 }
 
-            transcript = (text_override or "").strip()
-            detected_lang: str | None = None
-
             if not transcript:
                 if not audio_bytes:
                     await self._set_state(session, VoiceState.LISTENING)
@@ -158,25 +184,36 @@ class VoiceSessionManager:
                         "audio_base64": "",
                         "state": VoiceState.LISTENING.value,
                     }
-
                 await self._set_state(session, VoiceState.PROCESSING_STT)
-                try:
-                    stt_res = await stt_service.transcribe(
-                        audio_bytes=audio_bytes,
-                        filename=filename,
-                        content_type=content_type,
-                        is_raw_pcm=is_raw_pcm,
-                        sample_rate=sample_rate,
-                    )
-                except Exception as exc:
-                    logger.exception("STT failed")
-                    await self._set_state(session, VoiceState.LISTENING)
-                    return {
-                        "session_id": session.session_id,
-                        "error": f"STT error: {exc}",
-                        "state": VoiceState.LISTENING.value,
-                    }
+            else:
+                await self._set_state(session, VoiceState.THINKING)
 
+            history_snapshot = list(session.history)
+
+        # --- Step 1: STT (network I/O performed outside lock so cancel/half-duplex checks never block) ---
+        if not transcript:
+            try:
+                stt_res = await stt_service.transcribe(
+                    audio_bytes=audio_bytes or b"",
+                    filename=filename,
+                    content_type=content_type,
+                    is_raw_pcm=is_raw_pcm,
+                    sample_rate=sample_rate,
+                )
+            except Exception as exc:
+                logger.exception("STT failed")
+                async with lock:
+                    if not session.cancelled and self._active_session is session:
+                        await self._set_state(session, VoiceState.LISTENING)
+                return {
+                    "session_id": session.session_id,
+                    "error": f"STT error: {exc}",
+                    "state": VoiceState.LISTENING.value,
+                }
+
+            async with lock:
+                if session.cancelled or self._active_session is not session:
+                    return {"session_id": session.session_id, "cancelled": True, "state": VoiceState.IDLE.value}
                 transcript = stt_res.get("transcript", "")
                 detected_lang = stt_res.get("language_code")
                 if not transcript:
@@ -189,93 +226,39 @@ class VoiceSessionManager:
                         "audio_base64": "",
                         "state": VoiceState.LISTENING.value,
                     }
+                await self._set_state(session, VoiceState.THINKING)
 
-            if session.cancelled:
-                return {"session_id": session.session_id, "cancelled": True, "state": VoiceState.IDLE.value}
+        if session.cancelled or self._active_session is not session:
+            return {"session_id": session.session_id, "cancelled": True, "state": VoiceState.IDLE.value}
 
-            goodbye_match = bool(
-                re.search(
-                    r"\b(bye|goodbye|good bye|see you|exit|turn off|go to sleep|that's all|nothing else)\b",
-                    transcript.lower(),
-                )
+        goodbye_match = bool(
+            re.search(
+                r"\b(bye|goodbye|good bye|see you|exit|turn off|go to sleep|that's all|nothing else)\b",
+                transcript.lower(),
             )
-            if goodbye_match and len(transcript.split()) <= 5:
-                reply_text = "Bye! Call me whenever you need me."
-                tools_used = []
-                tts_res = {"audio_base64": "", "format": "wav", "amplitude_envelope": []}
-                try:
-                    tts_res = await tts_service.synthesize(reply_text, language_code=detected_lang)
-                except Exception as exc:
-                    logger.warning("TTS synthesis failed on goodbye: %s", exc)
-                envelope = tts_res.get("amplitude_envelope") or [0.45]
+        )
+        if goodbye_match and len(transcript.split()) <= 5:
+            reply_text = "Bye! Call me whenever you need me."
+            tools_used: list[str] = []
+            tts_res: dict[str, Any] = {"audio_base64": "", "format": "wav", "amplitude_envelope": []}
+            try:
+                tts_res = await tts_service.synthesize(reply_text, language_code=detected_lang)
+            except Exception as exc:
+                logger.warning("TTS synthesis failed on goodbye: %s", exc)
+            envelope = tts_res.get("amplitude_envelope") or [0.45]
+            async with lock:
+                if session.cancelled or self._active_session is not session:
+                    return {"session_id": session.session_id, "cancelled": True, "state": VoiceState.IDLE.value}
                 await self._set_state(
                     session,
                     VoiceState.SPEAKING,
                     amplitude=max(envelope),
                     extra={"amplitude_envelope": envelope},
                 )
-                return {
-                    "session_id": session.session_id,
-                    "empty": False,
-                    "end_conversation": True,
-                    "transcript": transcript,
-                    "response_text": reply_text,
-                    "tools_used": tools_used,
-                    "audio_base64": tts_res.get("audio_base64", ""),
-                    "audio_format": tts_res.get("format", "wav"),
-                    "amplitude_envelope": envelope,
-                    "state": VoiceState.SPEAKING.value,
-                }
-
-            await self._set_state(session, VoiceState.THINKING)
-
-            async def _on_tool_start(tool_name: str) -> None:
-                await self._set_state(session, VoiceState.EXECUTING_TOOL, extra={"tool": tool_name})
-
-            async def _on_tool_end(_tool_name: str) -> None:
-                await self._set_state(session, VoiceState.THINKING)
-
-            try:
-                conv_res = await conversation_service.generate_reply(
-                    user_text=transcript,
-                    history=session.history,
-                    on_tool_start=_on_tool_start,
-                    on_tool_end=_on_tool_end,
-                )
-                session.history = conv_res["history"]
-                reply_text = conv_res["reply_text"]
-                tools_used = conv_res["tools_used"]
-            except Exception as exc:
-                logger.exception("DeepSeek conversation failed")
-                reply_text = "Sorry, I had trouble reaching my brain just now. Try again in a moment."
-                tools_used = []
-
-            if session.cancelled:
-                return {"session_id": session.session_id, "cancelled": True, "state": VoiceState.IDLE.value}
-
-            tts_res = {"audio_base64": "", "format": "wav", "amplitude_envelope": []}
-            try:
-                tts_res = await tts_service.synthesize(reply_text, language_code=detected_lang)
-            except Exception as exc:
-                logger.warning("TTS synthesis failed (returning text only): %s", exc)
-
-            envelope = tts_res.get("amplitude_envelope") or [0.55]
-            peak_amp = max(envelope) if envelope else 0.55
-            await self._set_state(
-                session,
-                VoiceState.SPEAKING,
-                amplitude=peak_amp,
-                extra={"amplitude_envelope": envelope},
-            )
-
-            end_conv = goodbye_match or any(
-                t in {"start_study_session", "start_pomodoro"} for t in tools_used
-            )
-
             return {
                 "session_id": session.session_id,
                 "empty": False,
-                "end_conversation": end_conv,
+                "end_conversation": True,
                 "transcript": transcript,
                 "response_text": reply_text,
                 "tools_used": tools_used,
@@ -285,9 +268,78 @@ class VoiceSessionManager:
                 "state": VoiceState.SPEAKING.value,
             }
 
+        async def _on_tool_start(tool_name: str) -> None:
+            async with lock:
+                if not session.cancelled and self._active_session is session:
+                    await self._set_state(session, VoiceState.EXECUTING_TOOL, extra={"tool": tool_name})
+
+        async def _on_tool_end(_tool_name: str) -> None:
+            async with lock:
+                if not session.cancelled and self._active_session is session:
+                    await self._set_state(session, VoiceState.THINKING)
+
+        # --- Step 2: LLM + MCP Tools (outside lock) ---
+        new_history: list[dict[str, Any]] | None = None
+        try:
+            conv_res = await conversation_service.generate_reply(
+                user_text=transcript,
+                history=history_snapshot,
+                on_tool_start=_on_tool_start,
+                on_tool_end=_on_tool_end,
+            )
+            new_history = conv_res["history"]
+            reply_text = conv_res["reply_text"]
+            tools_used = conv_res["tools_used"]
+        except Exception:
+            logger.exception("DeepSeek conversation failed")
+            reply_text = "Sorry, I had trouble reaching my brain just now. Try again in a moment."
+            tools_used = []
+
+        if session.cancelled or self._active_session is not session:
+            return {"session_id": session.session_id, "cancelled": True, "state": VoiceState.IDLE.value}
+
+        # --- Step 3: TTS (outside lock) ---
+        tts_res = {"audio_base64": "", "format": "wav", "amplitude_envelope": []}
+        try:
+            tts_res = await tts_service.synthesize(reply_text, language_code=detected_lang)
+        except Exception as exc:
+            logger.warning("TTS synthesis failed (returning text only): %s", exc)
+
+        envelope = tts_res.get("amplitude_envelope") or [0.55]
+        peak_amp = max(envelope) if envelope else 0.55
+
+        async with lock:
+            if session.cancelled or self._active_session is not session:
+                return {"session_id": session.session_id, "cancelled": True, "state": VoiceState.IDLE.value}
+            if new_history is not None:
+                session.history = new_history
+            await self._set_state(
+                session,
+                VoiceState.SPEAKING,
+                amplitude=peak_amp,
+                extra={"amplitude_envelope": envelope},
+            )
+
+        end_conv = goodbye_match or any(
+            t in {"start_study_session", "start_pomodoro"} for t in tools_used
+        )
+
+        return {
+            "session_id": session.session_id,
+            "empty": False,
+            "end_conversation": end_conv,
+            "transcript": transcript,
+            "response_text": reply_text,
+            "tools_used": tools_used,
+            "audio_base64": tts_res.get("audio_base64", ""),
+            "audio_format": tts_res.get("format", "wav"),
+            "amplitude_envelope": envelope,
+            "state": VoiceState.SPEAKING.value,
+        }
+
     async def playback_done(self, session_id: str | None = None, continue_listening: bool = True) -> dict[str, Any]:
         """Called by mobile after TTS audio playback completes to resume LISTENING or end."""
-        async with self._lock:
+        async with self._get_lock():
             session = self._active_session
             if session is None or (session_id and session.session_id != session_id):
                 return {"active": False, "state": VoiceState.IDLE.value}
@@ -305,7 +357,7 @@ class VoiceSessionManager:
 
     async def end_session(self, session_id: str | None = None) -> dict[str, Any]:
         """Cancel and close the active Bumblebee voice session."""
-        async with self._lock:
+        async with self._get_lock():
             session = self._active_session
             if session is None or (session_id and session.session_id != session_id):
                 await ws_manager.broadcast(

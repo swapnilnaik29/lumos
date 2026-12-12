@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
@@ -17,7 +17,7 @@ router = APIRouter(prefix="/api/v1/desk-timer", tags=["desk-timer"])
 
 
 class StartTimerRequest(BaseModel):
-    duration_seconds: int
+    duration_seconds: int = Field(ge=1, le=86400)
     label: str = "Timer"
 
 

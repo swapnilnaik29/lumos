@@ -74,8 +74,13 @@ def render_pairing_screen(
         draw_pill(surface, fonts, 342, 20, "Connecting...", t.peach_soft, t.navy)
 
     if qr_data and qr_data.get("_pil_image") is not None:
-        pil_img = qr_data["_pil_image"].resize((176, 176))
-        qr_surf = pygame.image.fromstring(pil_img.tobytes(), pil_img.size, pil_img.mode)
+        qr_surf = qr_data.get("_pygame_surface")
+        if qr_surf is None:
+            pil_img = qr_data["_pil_image"]
+            if pil_img.size != (176, 176):
+                pil_img = pil_img.resize((176, 176))
+            qr_surf = pygame.image.fromstring(pil_img.tobytes(), pil_img.size, pil_img.mode)
+            qr_data["_pygame_surface"] = qr_surf
         qr_card = pygame.Rect(22, 78, 196, 196)
         draw_soft_card(surface, qr_card, color=t.white, radius=20)
         surface.blit(qr_surf, (32, 88))
@@ -205,20 +210,29 @@ def render_desk_timer_override_screen(
     sw = dt.get("stopwatch") or {}
     tm = dt.get("timer") or {}
     tm_active = tm.get("state") in ("running", "paused", "finished")
+    snap_mono = (snapshot or {}).get("_received_mono")
+    age_sec = max(0.0, time.monotonic() - float(snap_mono)) if snap_mono is not None else 0.0
 
     if tm_active:
         lbl = str(tm.get("label") or "TIMER").upper()[:20]
-        state_str = "TIME'S UP!" if tm.get("state") == "finished" else str(tm.get("state") or "").upper()
-        val_str = "00:00" if tm.get("state") == "finished" else format_seconds(tm.get("remaining_seconds", 0))
+        base_rem = max(0.0, float(tm.get("remaining_seconds") or 0.0))
+        if tm.get("state") == "running":
+            rem = max(0.0, base_rem - age_sec)
+        else:
+            rem = base_rem
+        is_finished = tm.get("state") == "finished" or (tm.get("state") == "running" and rem <= 0.0)
+        state_str = "TIME'S UP!" if is_finished else str(tm.get("state") or "").upper()
+        val_str = "00:00" if is_finished else format_seconds(rem)
         dur = max(1.0, float(tm.get("duration_seconds") or 1.0))
-        rem = max(0.0, float(tm.get("remaining_seconds") or 0.0))
-        prog = min(1.0, rem / dur)
-        card_col = t.coral_soft if tm.get("state") == "finished" else t.yellow_soft
-        badge_col = t.coral if tm.get("state") == "finished" else t.white
+        prog = 0.0 if is_finished else min(1.0, rem / dur)
+        card_col = t.coral_soft if is_finished else t.yellow_soft
+        badge_col = t.coral if is_finished else t.white
     else:
         lbl = "STOPWATCH"
         state_str = str(sw.get("state") or "").upper()
-        val_str = format_seconds(sw.get("elapsed_seconds", 0))
+        base_elapsed = max(0.0, float(sw.get("elapsed_seconds") or 0.0))
+        live_elapsed = base_elapsed + age_sec if sw.get("state") == "running" else base_elapsed
+        val_str = format_seconds(live_elapsed)
         prog = 0.0
         card_col = t.sky_soft
         badge_col = t.white

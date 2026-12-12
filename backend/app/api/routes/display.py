@@ -36,11 +36,11 @@ async def swipe_display(
         elif raw:
             try:
                 parsed = json.loads(raw)
-                if isinstance(parsed, int):
+                if isinstance(parsed, int) and not isinstance(parsed, bool):
                     code = parsed
                 elif isinstance(parsed, dict):
                     for key in ("direction", "value", "swipe", "code"):
-                        if key in parsed:
+                        if key in parsed and not isinstance(parsed[key], bool):
                             code = int(parsed[key])
                             break
             except Exception:

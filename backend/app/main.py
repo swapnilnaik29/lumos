@@ -32,8 +32,11 @@ from app.database.repositories.repositories import (
 )
 from app.database.session import SessionLocal, init_db
 from app.mcp.server import get_mcp_app, mcp_server
+from app.mcp.tool_registry import cancel_background_tasks
 from app.services.camera.stream_server import camera_stream_server
+from app.services.camera.udp_receiver import udp_frame_receiver
 from app.services.vision.pipeline import vision_pipeline
+from app.voice.conversation_service import conversation_service
 from app.voice.stt_service import stt_service
 from app.voice.tts_service import tts_service
 
@@ -65,19 +68,33 @@ async def lifespan(app: FastAPI):
     selected_device = (
         app.state.benchmark_result.selected_device
         if app.state.benchmark_result is not None
-        else "cpu"
+        else (settings.inference_device if settings.inference_device in ("cpu", "cuda") else "cpu")
     )
     loop = asyncio.get_running_loop()
-    vision_pipeline.start(loop, inference_device=selected_device)
-    await camera_stream_server.start(host=settings.host, port=settings.camera_stream_port)
-    async with mcp_server.session_manager.run():
-        try:
+    udp_started = False
+    vision_started = False
+    stream_started = False
+    try:
+        vision_pipeline.start(loop, inference_device=selected_device)
+        vision_started = True
+        await camera_stream_server.start(host=settings.host, port=settings.camera_stream_port)
+        stream_started = True
+        if settings.enable_udp_camera:
+            udp_frame_receiver.start(host=settings.host, port=settings.camera_udp_port)
+            udp_started = True
+        async with mcp_server.session_manager.run():
             yield
-        finally:
+    finally:
+        if udp_started:
+            udp_frame_receiver.stop()
+        if stream_started:
             await camera_stream_server.stop()
+        if vision_started:
             vision_pipeline.stop()
-            await stt_service.close()
-            await tts_service.close()
+        await cancel_background_tasks()
+        await conversation_service.close()
+        await stt_service.close()
+        await tts_service.close()
 
 
 def create_app() -> FastAPI:

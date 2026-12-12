@@ -82,10 +82,17 @@ class SarvamSTTService:
     """Async client for Sarvam Saaras v4 STT supporting English, Hindi, and Hinglish."""
 
     def __init__(self) -> None:
-        self._client = httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=5.0))
+        self._client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=5.0))
+        return self._client
 
     async def close(self) -> None:
-        await self._client.aclose()
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
 
     async def transcribe(
         self,
@@ -127,7 +134,7 @@ class SarvamSTTService:
 
         files = {"file": (filename, payload_bytes, content_type)}
 
-        resp = await self._client.post(SARVAM_STT_URL, headers=headers, data=data, files=files)
+        resp = await self._get_client().post(SARVAM_STT_URL, headers=headers, data=data, files=files)
         if resp.status_code >= 400:
             logger.error("Sarvam STT failed status=%s body=%s", resp.status_code, resp.text[:300])
             resp.raise_for_status()

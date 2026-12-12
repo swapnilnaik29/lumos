@@ -8,22 +8,37 @@
   const devicesListEl = document.getElementById("devicesList");
   const liveFeedEl = document.getElementById("liveFeed");
   const feedOfflineEl = document.getElementById("feedOffline");
+  const feedHintEl = document.getElementById("feedHint");
 
   const STORAGE_KEY = "lumos_admin_backend_url";
   const defaultHost = window.location.hostname || "127.0.0.1";
-  let baseUrl = localStorage.getItem(STORAGE_KEY) || `http://${defaultHost}:8000`;
+
+  function normalizeBaseUrl(raw) {
+    let cleaned = String(raw || "").trim().replace(/\/+$/, "");
+    if (!cleaned) {
+      cleaned = `http://${defaultHost}:8000`;
+    }
+    if (!/^https?:\/\//i.test(cleaned)) {
+      cleaned = `http://${cleaned}`;
+    }
+    return cleaned;
+  }
+
+  let baseUrl = normalizeBaseUrl(localStorage.getItem(STORAGE_KEY) || `http://${defaultHost}:8000`);
   urlInput.value = baseUrl;
 
   let ws = null;
+  let wsReconnectTimer = null;
   let devicesMap = new Map();
   let snapshotTimer = null;
   let usingSnapshotFallback = false;
+  let feedGeneration = 0;
 
   function getWsUrl() {
     if (baseUrl.startsWith("https://")) {
-      return baseUrl.replace("https://", "wss://") + "/ws/admin";
+      return baseUrl.replace(/^https:\/\//i, "wss://") + "/ws/admin";
     }
-    return baseUrl.replace("http://", "ws://") + "/ws/admin";
+    return baseUrl.replace(/^http:\/\//i, "ws://") + "/ws/admin";
   }
 
   function formatUtcToLocal(iso) {
@@ -54,7 +69,7 @@
         : `<span class="badge badge-danger">Disconnected</span>`;
 
       const ageText = d.heartbeat_age_seconds !== null && d.heartbeat_age_seconds !== undefined
-        ? `${d.heartbeat_age_seconds}s ago`
+        ? `${Number(d.heartbeat_age_seconds).toFixed(1)}s ago`
         : "N/A";
 
       return `
@@ -111,10 +126,15 @@
   }
 
   function escapeAttr(str) {
-    return String(str).replace(/'/g, "\\'");
+    return String(str)
+      .replace(/\\/g, "\\\\")
+      .replace(/'/g, "\\'")
+      .replace(/"/g, "&quot;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
   }
 
-  async function fetchHealthAndDevices() {
+  async function fetchHealthAndDevices(forceRestartFeed = false) {
     try {
       const [hResp, dResp] = await Promise.all([
         fetch(`${baseUrl}/api/health`),
@@ -122,17 +142,28 @@
       ]);
       if (hResp.ok) {
         const h = await hResp.json();
+        const fpsVal = Number(h.camera_fps || 0).toFixed(1);
         camStatusEl.textContent = h.camera_connected
-          ? `Connected (${h.camera_fps} FPS)`
+          ? `Connected (${fpsVal} FPS)`
           : "Disconnected";
         camStatusEl.className = `badge ${h.camera_connected ? "badge-ok" : "badge-danger"}`;
-        infDeviceEl.textContent = `${h.inference_device.toUpperCase()} (${h.cpu_benchmark_ms} ms)`;
+
+        const devLabel = String(h.inference_device || "unknown").toUpperCase();
+        const benchMs = h.inference_device === "cuda" && h.cuda_benchmark_ms != null
+          ? Number(h.cuda_benchmark_ms).toFixed(1)
+          : Number(h.cpu_benchmark_ms || 0).toFixed(1);
+        infDeviceEl.textContent = `${devLabel} (${benchMs} ms)`;
 
         if (h.camera_connected) {
-          startVideoFeed();
+          startVideoFeed(forceRestartFeed);
         } else {
-          stopVideoFeed();
+          stopVideoFeed("Waiting for camera frames...");
         }
+      } else {
+        camStatusEl.textContent = `Backend Error (${hResp.status})`;
+        camStatusEl.className = "badge badge-danger";
+        infDeviceEl.textContent = "--";
+        stopVideoFeed("Backend health check failed");
       }
       if (dResp.ok) {
         const devices = await dResp.json();
@@ -144,53 +175,112 @@
       }
     } catch (err) {
       console.error("Failed to fetch status:", err);
+      camStatusEl.textContent = "Backend Offline";
+      camStatusEl.className = "badge badge-danger";
+      infDeviceEl.textContent = "--";
+      stopVideoFeed("Backend unreachable — retrying...");
     }
   }
 
-  function startVideoFeed() {
+  function clearSnapshotTimer() {
+    if (snapshotTimer) {
+      clearTimeout(snapshotTimer);
+      snapshotTimer = null;
+    }
+  }
+
+  function startVideoFeed(forceRestart = false) {
     const streamUrl = `${baseUrl}/api/v1/camera/stream`;
-    if (liveFeedEl.dataset.activeSrc === streamUrl && !usingSnapshotFallback) {
+    if (!forceRestart && liveFeedEl.dataset.activeSrc === streamUrl) {
       return;
     }
+    clearSnapshotTimer();
     usingSnapshotFallback = false;
+    feedGeneration += 1;
+    const gen = feedGeneration;
+
     liveFeedEl.dataset.activeSrc = streamUrl;
+    if (feedHintEl) {
+      feedHintEl.textContent = "Streaming live MJPEG from active camera source";
+    }
     liveFeedEl.onerror = () => {
-      // Fallback to rapid JPEG snapshot polling if MJPEG stream fails/stalls
+      if (gen !== feedGeneration) return;
+      // Fallback to sequential JPEG snapshot polling if MJPEG stream fails/stalls
       if (!usingSnapshotFallback) {
         usingSnapshotFallback = true;
-        startSnapshotPolling();
+        startSnapshotPolling(gen);
       }
     };
     liveFeedEl.onload = () => {
+      if (gen !== feedGeneration) return;
       liveFeedEl.style.display = "block";
       feedOfflineEl.style.display = "none";
     };
-    liveFeedEl.src = streamUrl;
+    liveFeedEl.src = `${streamUrl}?t=${Date.now()}`;
     liveFeedEl.style.display = "block";
     feedOfflineEl.style.display = "none";
   }
 
-  function startSnapshotPolling() {
-    if (snapshotTimer) clearInterval(snapshotTimer);
-    snapshotTimer = setInterval(() => {
+  function startSnapshotPolling(gen) {
+    clearSnapshotTimer();
+    if (gen !== feedGeneration) return;
+    if (feedHintEl) {
+      feedHintEl.textContent = "Snapshot fallback active (sequential JPEG polling)";
+    }
+
+    const scheduleNext = (delayMs) => {
+      clearSnapshotTimer();
+      if (gen !== feedGeneration || !usingSnapshotFallback) return;
+      snapshotTimer = setTimeout(() => {
+        if (gen !== feedGeneration || !usingSnapshotFallback) return;
+        loadNextSnapshot();
+      }, delayMs);
+    };
+
+    const loadNextSnapshot = () => {
+      if (gen !== feedGeneration || !usingSnapshotFallback) return;
+      liveFeedEl.onload = () => {
+        if (gen !== feedGeneration) return;
+        liveFeedEl.style.display = "block";
+        feedOfflineEl.style.display = "none";
+        scheduleNext(66); // ~15 FPS max without piling up overlapping requests
+      };
+      liveFeedEl.onerror = () => {
+        if (gen !== feedGeneration) return;
+        scheduleNext(500); // Back off briefly on transient error/404
+      };
       liveFeedEl.src = `${baseUrl}/api/v1/camera/latest.jpg?t=${Date.now()}`;
-    }, 120);
+    };
+
+    loadNextSnapshot();
   }
 
-  function stopVideoFeed() {
-    if (snapshotTimer) {
-      clearInterval(snapshotTimer);
-      snapshotTimer = null;
-    }
+  function stopVideoFeed(message = "Waiting for camera frames...") {
+    feedGeneration += 1;
+    clearSnapshotTimer();
     usingSnapshotFallback = false;
+    liveFeedEl.onload = null;
+    liveFeedEl.onerror = null;
     liveFeedEl.style.display = "none";
+    feedOfflineEl.textContent = message;
     feedOfflineEl.style.display = "block";
+    if (feedHintEl) {
+      feedHintEl.textContent = "Streaming from active camera source";
+    }
     liveFeedEl.removeAttribute("src");
     delete liveFeedEl.dataset.activeSrc;
   }
 
   function connectWs() {
+    if (wsReconnectTimer) {
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
+    }
     if (ws) {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
       ws.close();
       ws = null;
     }
@@ -198,16 +288,25 @@
     wsStatusEl.className = "badge badge-warn";
 
     try {
-      ws = new WebSocket(getWsUrl());
-      ws.onopen = () => {
+      const sock = new WebSocket(getWsUrl());
+      ws = sock;
+      sock.onopen = () => {
+        if (ws !== sock) return;
         wsStatusEl.textContent = "Live";
         wsStatusEl.className = "badge badge-ok";
       };
-      ws.onmessage = (event) => {
-        const msg = JSON.parse(event.data);
+      sock.onmessage = (event) => {
+        if (ws !== sock) return;
+        let msg;
+        try {
+          msg = JSON.parse(event.data);
+        } catch (err) {
+          console.warn("Ignoring malformed WS message:", err);
+          return;
+        }
         if (msg.event_type === "devices_snapshot") {
           devicesMap.clear();
-          for (const d of msg.payload.devices || []) {
+          for (const d of (msg.payload && msg.payload.devices) || []) {
             devicesMap.set(d.device_id, d);
           }
           renderDevices();
@@ -221,44 +320,75 @@
           fetchHealthAndDevices();
         }
       };
-      ws.onclose = () => {
+      sock.onerror = () => {
+        if (ws !== sock) return;
+        wsStatusEl.textContent = "Error";
+        wsStatusEl.className = "badge badge-danger";
+      };
+      sock.onclose = () => {
+        if (ws !== sock) return;
+        ws = null;
         wsStatusEl.textContent = "Reconnecting...";
         wsStatusEl.className = "badge badge-danger";
-        setTimeout(connectWs, 3000);
+        wsReconnectTimer = setTimeout(connectWs, 3000);
       };
     } catch (_) {
       wsStatusEl.textContent = "Offline";
       wsStatusEl.className = "badge badge-danger";
+      wsReconnectTimer = setTimeout(connectWs, 3000);
     }
   }
 
   window.lumosAdmin = {
     async toggleAdmin(deviceId, enabled) {
-      await fetch(`${baseUrl}/api/device/${encodeURIComponent(deviceId)}/admin`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ admin_enabled: enabled }),
-      });
+      try {
+        const resp = await fetch(`${baseUrl}/api/device/${encodeURIComponent(deviceId)}/admin`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ admin_enabled: enabled }),
+        });
+        if (!resp.ok) {
+          console.error("Failed to toggle admin state:", resp.status);
+        }
+      } catch (err) {
+        console.error("Failed to toggle admin state:", err);
+      }
       await fetchHealthAndDevices();
     },
     async resetPairing(deviceId) {
-      await fetch(`${baseUrl}/api/device/reset?device_id=${encodeURIComponent(deviceId)}`, {
-        method: "POST",
-      });
+      try {
+        const resp = await fetch(`${baseUrl}/api/device/reset?device_id=${encodeURIComponent(deviceId)}`, {
+          method: "POST",
+        });
+        if (!resp.ok) {
+          console.error("Failed to reset pairing:", resp.status);
+        }
+      } catch (err) {
+        console.error("Failed to reset pairing:", err);
+      }
       await fetchHealthAndDevices();
     },
   };
 
-  saveUrlBtn.addEventListener("click", () => {
-    baseUrl = urlInput.value.trim().replace(/\/+$/, "");
+  function applyBackendUrl() {
+    baseUrl = normalizeBaseUrl(urlInput.value);
+    urlInput.value = baseUrl;
     localStorage.setItem(STORAGE_KEY, baseUrl);
-    fetchHealthAndDevices();
+    stopVideoFeed("Connecting to new backend...");
+    fetchHealthAndDevices(true);
     connectWs();
+  }
+
+  saveUrlBtn.addEventListener("click", applyBackendUrl);
+  urlInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      applyBackendUrl();
+    }
   });
 
-  refreshBtn.addEventListener("click", fetchHealthAndDevices);
+  refreshBtn.addEventListener("click", () => fetchHealthAndDevices(true));
 
   fetchHealthAndDevices();
   connectWs();
-  setInterval(fetchHealthAndDevices, 5000);
+  setInterval(() => fetchHealthAndDevices(false), 5000);
 })();

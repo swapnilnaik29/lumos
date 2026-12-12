@@ -18,22 +18,24 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["websocket"])
 
 
+async def _send_channel_snapshot(channel: str, websocket: WebSocket) -> None:
+    if channel == "admin":
+        with SessionLocal() as db:
+            get_or_create_default_device(db)
+            devices = db.query(Device).all()
+            payload = {"devices": [compute_device_status(d) for d in devices]}
+        await ws_manager.send_personal(websocket, "devices_snapshot", payload)
+    else:
+        with SessionLocal() as db:
+            snap = build_display_state_snapshot(db)
+        await ws_manager.send_personal(websocket, "state_snapshot", snap)
+
+
 async def _handle_ws_channel(channel: str, websocket: WebSocket) -> None:
     await ws_manager.connect(channel, websocket)
     try:
         # Send immediate full snapshot on connect / reconnect
-        with SessionLocal() as db:
-            if channel == "admin":
-                get_or_create_default_device(db)
-                devices = db.query(Device).all()
-                await ws_manager.send_personal(
-                    websocket,
-                    "devices_snapshot",
-                    {"devices": [compute_device_status(d) for d in devices]},
-                )
-            else:
-                snap = build_display_state_snapshot(db)
-                await ws_manager.send_personal(websocket, "state_snapshot", snap)
+        await _send_channel_snapshot(channel, websocket)
 
         while True:
             raw = await websocket.receive_text()
@@ -42,18 +44,20 @@ async def _handle_ws_channel(channel: str, websocket: WebSocket) -> None:
             except json.JSONDecodeError:
                 continue
 
+            if not isinstance(msg, dict):
+                continue
+
             action = msg.get("action")
             if action == "request_snapshot":
-                with SessionLocal() as db:
-                    snap = build_display_state_snapshot(db)
-                    await ws_manager.send_personal(websocket, "state_snapshot", snap)
+                await _send_channel_snapshot(channel, websocket)
             elif action == "ping":
                 await ws_manager.send_personal(websocket, "pong", {})
 
     except WebSocketDisconnect:
-        await ws_manager.disconnect(channel, websocket)
+        pass
     except Exception as exc:
         logger.debug("WebSocket error on channel=%s: %s", channel, exc)
+    finally:
         await ws_manager.disconnect(channel, websocket)
 
 

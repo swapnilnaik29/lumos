@@ -288,6 +288,10 @@ class VoiceSessionManager extends ChangeNotifier {
       if (resp.statusCode == 200) {
         final data = jsonDecode(resp.body) as Map<String, dynamic>;
         _sessionId = data['session_id'] as String?;
+      } else {
+        _errorMessage = 'Voice wake failed (${resp.statusCode}).';
+        await cancelSession();
+        return;
       }
     } catch (_) {
       // Backend unreachable; report cleanly and restore wake word
@@ -554,6 +558,7 @@ class VoiceSessionManager extends ChangeNotifier {
             headers: {'Content-Type': 'application/json'},
             body: jsonEncode({'session_id': sid}),
           )
+          .timeout(const Duration(seconds: 4))
           .catchError((_) => http.Response('', 500));
     }
 

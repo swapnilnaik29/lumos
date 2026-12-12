@@ -17,9 +17,22 @@ import requests
 import websockets
 from PIL import Image
 
-from lumos.config.settings import DisplayConfig, discover_backend_ip
+from lumos.config.settings import DisplayConfig, derive_ws_url, discover_backend_ip
 
 logger = logging.getLogger("lumos.display.net")
+
+# All backend WebSocket event types whose payload is a full DisplayStateSnapshot
+SNAPSHOT_EVENT_TYPES = frozenset({
+    "state_snapshot",
+    "desk_timer_updated",
+    "alarms_updated",
+    "reminders_updated",
+    "tasks_updated",
+    "session_started",
+    "session_stopped",
+    "session_paused",
+    "session_resumed",
+})
 
 
 class BackendClient:
@@ -168,17 +181,22 @@ class BackendClient:
             self._events.clear()
             return items
 
+    def _store_snapshot(self, data: dict[str, Any]) -> None:
+        snap = dict(data)
+        snap["_received_mono"] = time.monotonic()
+        with self._lock:
+            self._snapshot = snap
+
     def _fetch_initial_snapshot(self) -> None:
         try:
             resp = requests.get(f"{self.config.backend_url}/api/display/state", timeout=3.0)
             if resp.status_code == 200:
                 data = resp.json()
-                with self._lock:
-                    self._snapshot = data
+                self._store_snapshot(data)
                 if not data.get("registered", False):
                     self._fetch_pairing_qr()
-        except requests.RequestException:
-            pass
+        except requests.RequestException as exc:
+            logger.debug("Initial snapshot fetch failed: %s", exc)
 
     def _fetch_pairing_qr(self) -> None:
         try:
@@ -190,7 +208,7 @@ class BackendClient:
             if resp.status_code == 200:
                 qr_json = resp.json()
                 raw_png = base64.b64decode(qr_json["qr_image_base64"])
-                pil_img = Image.open(io.BytesIO(raw_png)).convert("RGB")
+                pil_img = Image.open(io.BytesIO(raw_png)).convert("RGB").resize((176, 176))
                 qr_json["_pil_image"] = pil_img
                 with self._lock:
                     self._qr_data = qr_json
@@ -221,6 +239,7 @@ class BackendClient:
         asyncio.run(self._ws_async_loop())
 
     async def _ws_async_loop(self) -> None:
+        await asyncio.to_thread(self._fetch_initial_snapshot)
         while not self._stop_event.is_set():
             try:
                 async with websockets.connect(self.config.ws_url, ping_interval=10, ping_timeout=5) as ws:
@@ -236,13 +255,18 @@ class BackendClient:
                         except asyncio.TimeoutError:
                             continue
 
-                        msg = json.loads(raw)
-                        ev_type = msg.get("event_type")
-                        payload = msg.get("payload", {})
+                        try:
+                            msg = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
 
-                        if ev_type == "state_snapshot":
-                            with self._lock:
-                                self._snapshot = payload
+                        ev_type = msg.get("event_type")
+                        payload = msg.get("payload")
+                        if not isinstance(payload, dict):
+                            payload = {}
+
+                        if ev_type in SNAPSHOT_EVENT_TYPES:
+                            self._store_snapshot(payload)
                             if not payload.get("registered", False):
                                 await asyncio.to_thread(self._fetch_pairing_qr)
                         else:
@@ -259,7 +283,7 @@ class BackendClient:
                     found_ip = await asyncio.to_thread(discover_backend_ip)
                     if found_ip:
                         new_http = f"http://{found_ip}:8000"
-                        new_ws = f"ws://{found_ip}:8000/ws/display"
+                        new_ws = derive_ws_url(new_http, "/ws/display")
                         if new_http != self.config.backend_url:
                             self.config.backend_url = new_http
                             self.config.ws_url = new_ws

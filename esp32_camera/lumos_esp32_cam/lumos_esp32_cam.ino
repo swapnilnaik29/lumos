@@ -1,15 +1,18 @@
 /*
- * LUMOS ESP32-CAM (OV2640) Simple High-Speed TCP Streamer
+ * LUMOS ESP32-CAM (OV2640) High-Speed TCP Streamer
  *
  * Streams raw JPEG frames directly to dedicated backend port 8002
  * (keeps port 8000 free for Flutter, Raspberry Pi, Voice & MCP):
  *   TCP <BACKEND_IP>:8002
  *
- * Frame format:
- *   [4-byte big-endian length] + [raw JPEG bytes]
+ * Frame format (big-endian):
+ *   [4-byte uint32 length] + [raw JPEG bytes]
  *
- * Zero HTTP overhead, zero response waiting, zero camera-side queue,
- * maximum achievable FPS.
+ * Reliability & FPS optimizations:
+ * - Triple-buffered PSRAM capture with CAMERA_GRAB_LATEST
+ * - Chunked writeAll() loop handles partial TCP writes without dropping the socket
+ * - Guard against empty/oversized JPEGs that would close the server connection
+ * - Capped exponential reconnect backoff & Wi-Fi auto-reconnect with sleep disabled
  *
  * Board: AI Thinker ESP32-CAM (ESP32 Arduino Core)
  */
@@ -18,13 +21,18 @@
 #include <WiFi.h>
 
 // ============================================================================
-// USER CONFIGURATION — UPDATE WIFI CREDENTIALS BEFORE FLASHING
+// USER CONFIGURATION — UPDATE WIFI CREDENTIALS & BACKEND IP BEFORE FLASHING
 // ============================================================================
 const char* WIFI_SSID     = "YOUR_WIFI_SSID";
 const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
 
-const IPAddress BACKEND_IP(10, 183, 224, 94);
+// Replace with your backend PC's LAN IP (printed by start_all_final.bat)
+const IPAddress BACKEND_IP(192, 168, 1, 100);
 const uint16_t CAMERA_PORT = 8002;
+
+// Backend rotates esp32-* feeds 180 deg by default (LUMOS_CAMERA_ROTATE_180=esp32).
+// Set this to 1 ONLY if you also set LUMOS_CAMERA_ROTATE_180=none on the backend.
+#define CAMERA_ROTATE_180_HW 0
 
 // ============================================================================
 // AI-THINKER ESP32-CAM (OV2640) PINOUT
@@ -49,14 +57,19 @@ const uint16_t CAMERA_PORT = 8002;
 
 #define FLASH_LED_PIN      4
 
+static constexpr size_t MAX_FRAME_BYTES = 512 * 1024;
+static constexpr size_t WRITE_CHUNK_BYTES = 4096;
+static constexpr uint32_t WRITE_TIMEOUT_MS = 1500;
+
 static WiFiClient streamClient;
 static unsigned long lastStatsMs = 0;
 static uint32_t sentFrames = 0;
 static uint32_t failCount = 0;
 static uint64_t sentBytes = 0;
+static uint32_t reconnectBackoffMs = 250;
 
 bool initCamera() {
-  camera_config_t config;
+  camera_config_t config = {};
   config.ledc_channel = LEDC_CHANNEL_0;
   config.ledc_timer = LEDC_TIMER_0;
   config.pin_d0 = Y2_GPIO_NUM;
@@ -80,9 +93,9 @@ bool initCamera() {
   config.grab_mode = CAMERA_GRAB_LATEST;
 
   config.frame_size = FRAMESIZE_QVGA; // 320x240
-  config.jpeg_quality = 16;
+  config.jpeg_quality = 18;           // Compact ~4-8KB JPEGs for high Wi-Fi FPS
   if (psramFound()) {
-    config.fb_count = 2;
+    config.fb_count = 3;              // Triple-buffer DMA while TCP transmits
     config.fb_location = CAMERA_FB_IN_PSRAM;
   } else {
     config.fb_count = 1;
@@ -95,15 +108,27 @@ bool initCamera() {
     return false;
   }
 
-  Serial.printf("[CAM] OV2640 ready (320x240 QVGA, PSRAM=%s)\n",
-                psramFound() ? "yes" : "no");
+  sensor_t* s = esp_camera_sensor_get();
+  if (s != nullptr) {
+    s->set_framesize(s, FRAMESIZE_QVGA);
+    s->set_quality(s, 18);
+#if CAMERA_ROTATE_180_HW
+    s->set_vflip(s, 1);
+    s->set_hmirror(s, 1);
+#endif
+  }
+
+  Serial.printf("[CAM] OV2640 ready (320x240 QVGA, fb_count=%d, PSRAM=%s)\n",
+                config.fb_count, psramFound() ? "yes" : "no");
   return true;
 }
 
 void ensureWiFi() {
   if (WiFi.status() == WL_CONNECTED) return;
   Serial.printf("[WIFI] Connecting to %s", WIFI_SSID);
+  WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
   WiFi.setSleep(false);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
@@ -129,8 +154,35 @@ bool ensureStreamConnected() {
     return false;
   }
   streamClient.setNoDelay(true);
+  streamClient.setTimeout(2);
+  reconnectBackoffMs = 250;
   Serial.printf("[STREAM] Connected to %s:%u\n",
                 BACKEND_IP.toString().c_str(), CAMERA_PORT);
+  return true;
+}
+
+bool writeAll(WiFiClient& client, const uint8_t* data, size_t len, uint32_t timeoutMs) {
+  size_t writtenTotal = 0;
+  unsigned long lastProgressMs = millis();
+
+  while (writtenTotal < len) {
+    if (!client.connected()) {
+      return false;
+    }
+    size_t remaining = len - writtenTotal;
+    size_t chunk = remaining > WRITE_CHUNK_BYTES ? WRITE_CHUNK_BYTES : remaining;
+    size_t n = client.write(data + writtenTotal, chunk);
+    if (n > 0) {
+      writtenTotal += n;
+      lastProgressMs = millis();
+    } else {
+      if ((millis() - lastProgressMs) >= timeoutMs) {
+        return false;
+      }
+      delay(2);
+    }
+    yield();
+  }
   return true;
 }
 
@@ -159,12 +211,21 @@ void loop() {
 
   if (!ensureStreamConnected()) {
     failCount++;
-    delay(500);
+    delay(reconnectBackoffMs);
+    reconnectBackoffMs = (reconnectBackoffMs < 2000) ? (reconnectBackoffMs * 2) : 2000;
     return;
   }
 
   camera_fb_t* fb = esp_camera_fb_get();
   if (!fb) {
+    delay(5);
+    return;
+  }
+
+  // Guard against empty or corrupted oversized frames before sending header
+  if (fb->len < 12 || fb->len > MAX_FRAME_BYTES || fb->buf[0] != 0xFF || fb->buf[1] != 0xD8) {
+    esp_camera_fb_return(fb);
+    failCount++;
     return;
   }
 
@@ -176,8 +237,8 @@ void loop() {
     (uint8_t)(len & 0xFF)
   };
 
-  bool ok = (streamClient.write(hdr, 4) == 4) &&
-            (streamClient.write(fb->buf, len) == len);
+  bool ok = writeAll(streamClient, hdr, 4, WRITE_TIMEOUT_MS) &&
+            writeAll(streamClient, fb->buf, len, WRITE_TIMEOUT_MS);
 
   esp_camera_fb_return(fb);
 
@@ -187,6 +248,7 @@ void loop() {
   } else {
     failCount++;
     streamClient.stop();
+    delay(100);
   }
 
   unsigned long now = millis();

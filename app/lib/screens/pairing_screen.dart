@@ -42,8 +42,10 @@ class _PairingScreenState extends State<PairingScreen> {
     setState(() => _error = null);
     try {
       final qr = await widget.api.fetchPairingQr();
+      if (!mounted) return;
       _payloadCtrl.text = qr['qr_payload'] as String? ?? '';
     } catch (e) {
+      if (!mounted) return;
       setState(() => _error = e.toString());
     }
   }
@@ -62,17 +64,27 @@ class _PairingScreenState extends State<PairingScreen> {
     });
 
     try {
-      final parsed = jsonDecode(rawPayload) as Map<String, dynamic>;
-      final deviceId = parsed['device_id'] as String;
-      final token = parsed['pairing_token'] as String;
+      final decoded = jsonDecode(rawPayload);
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('Invalid QR payload JSON.');
+      }
+      final deviceId = decoded['device_id'] as String?;
+      final token = decoded['pairing_token'] as String?;
+      if (deviceId == null || deviceId.isEmpty || token == null || token.isEmpty) {
+        throw const FormatException('QR payload missing device_id or pairing_token.');
+      }
       await widget.api.submitPairing(
         deviceId: deviceId,
         pairingToken: token,
         userName: name,
       );
-      widget.onPaired();
+      if (mounted) {
+        widget.onPaired();
+      }
     } catch (e) {
-      setState(() => _error = 'Pairing error: $e');
+      if (mounted) {
+        setState(() => _error = 'Pairing error: $e');
+      }
     } finally {
       if (mounted) {
         setState(() => _submitting = false);

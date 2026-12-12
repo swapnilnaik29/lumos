@@ -293,3 +293,84 @@ def test_stt_noise_gate_rejects_faint_noise_and_keeps_loud_speech():
     cleaned, ok_loud = filter_background_noise_wav(pcm16_to_wav_bytes(loud_pcm))
     assert ok_loud is True
     assert len(cleaned) > 44
+
+
+def test_openai_schemas_match_tool_functions_and_input_validation():
+    from app.mcp.tool_registry import OPENAI_TOOL_SCHEMAS
+
+    schema_names = {s["function"]["name"] for s in OPENAI_TOOL_SCHEMAS}
+    assert schema_names == set(TOOL_FUNCTIONS.keys())
+
+    async def _run():
+        assert "error" in (await create_alarm(label="Bad", time_hhmm="25:99"))
+        assert "error" in (await create_reminder(title="Bad", time_hhmm="invalid"))
+        assert "error" in (await create_reminder(title="Bad", remind_at_iso="not-a-date"))
+        assert "error" in (await add_todo(title="Bad", due_at_iso="not-a-date"))
+
+    asyncio.run(_run())
+
+
+def test_tts_envelope_numpy_and_client_recreation():
+    import struct
+    from app.voice.stt_service import SarvamSTTService
+    from app.voice.tts_service import SarvamTTSService, _compute_wav_amplitude_envelope
+
+    loud_pcm = struct.pack("<" + "h" * 2000, *([6000, -6000] * 1000))
+    env = _compute_wav_amplitude_envelope(pcm16_to_wav_bytes(loud_pcm), slices=8)
+    assert len(env) == 8
+    assert all(0.0 <= v <= 1.0 for v in env)
+    assert max(env) > 0.5
+
+    async def _run():
+        stt = SarvamSTTService()
+        tts = SarvamTTSService()
+        c1 = stt._get_client()
+        t1 = tts._get_client()
+        await stt.close()
+        await tts.close()
+        c2 = stt._get_client()
+        t2 = tts._get_client()
+        assert c2 is not c1 and not c2.is_closed
+        assert t2 is not t1 and not t2.is_closed
+        await stt.close()
+        await tts.close()
+
+    asyncio.run(_run())
+
+
+def test_voice_session_non_blocking_half_duplex_and_cancellation():
+    mgr = VoiceSessionManager()
+    wav_bytes = pcm16_to_wav_bytes(b"\x00\x01" * 800, sample_rate=16000)
+
+    async def _run():
+        sess = await mgr.start_wake_session(device_id="test-phone")
+        stt_started = asyncio.Event()
+        release_stt = asyncio.Event()
+
+        async def slow_stt(**_kwargs):
+            stt_started.set()
+            await release_stt.wait()
+            return {"transcript": "Hello", "language_code": "en-IN", "empty": False}
+
+        with patch("app.voice.voice_session.stt_service.transcribe", side_effect=slow_stt):
+            first_task = asyncio.create_task(
+                mgr.process_utterance(session_id=sess.session_id, audio_bytes=wav_bytes)
+            )
+            await asyncio.wait_for(stt_started.wait(), timeout=2.0)
+
+            # Concurrent utterance must immediately return Half-duplex error without blocking on STT
+            second = await asyncio.wait_for(
+                mgr.process_utterance(session_id=sess.session_id, audio_bytes=wav_bytes),
+                timeout=1.0,
+            )
+            assert "Half-duplex active" in second["error"]
+
+            # end_session must immediately cancel without waiting for slow_stt
+            ended = await asyncio.wait_for(mgr.end_session(session_id=sess.session_id), timeout=1.0)
+            assert ended["active"] is False
+
+            release_stt.set()
+            first_res = await asyncio.wait_for(first_task, timeout=2.0)
+            assert first_res.get("cancelled") is True
+
+    asyncio.run(_run())

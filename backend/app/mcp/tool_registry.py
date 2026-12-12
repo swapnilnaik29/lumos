@@ -39,13 +39,42 @@ VALID_NAV_PAGES = {
 }
 
 
+_background_tasks: set[asyncio.Task[Any]] = set()
+
+
+async def cancel_background_tasks() -> None:
+    """Cancel any pending background UI tasks cleanly during application shutdown."""
+    tasks = list(_background_tasks)
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    _background_tasks.clear()
+
+
+def _normalize_hhmm(value: str) -> str | None:
+    parts = value.strip().split(":")
+    if len(parts) != 2:
+        return None
+    try:
+        hh, mm = int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return None
+    return f"{hh:02d}:{mm:02d}"
+
+
 def _parse_iso_dt(value: str | None) -> datetime | None:
     if not value:
         return None
     cleaned = value.strip()
     if cleaned.endswith("Z"):
         cleaned = cleaned[:-1] + "+00:00"
-    dt = datetime.fromisoformat(cleaned)
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
     if dt.tzinfo is None:
         # Treat naive timestamps as local time before converting to UTC
         local_tz = datetime.now().astimezone().tzinfo
@@ -73,10 +102,13 @@ async def create_alarm(
     repeat_days: str = "",
 ) -> dict[str, Any]:
     """Create a new alarm in LUMOS (time_hhmm in 24h HH:MM format, e.g. '07:00')."""
+    norm_time = _normalize_hhmm(time_hhmm)
+    if norm_time is None:
+        return {"error": "time_hhmm must be valid 24-hour HH:MM (00:00 to 23:59)."}
     with SessionLocal() as db:
         alarm = Alarm(
             label=label.strip() or "Alarm",
-            time_hhmm=time_hhmm.strip(),
+            time_hhmm=norm_time,
             repeat_days=repeat_days.strip(),
             enabled=True,
         )
@@ -128,7 +160,10 @@ async def update_alarm(
         if label is not None:
             alarm.label = label.strip()
         if time_hhmm is not None:
-            alarm.time_hhmm = time_hhmm.strip()
+            norm_time = _normalize_hhmm(time_hhmm)
+            if norm_time is None:
+                return {"error": "time_hhmm must be valid 24-hour HH:MM (00:00 to 23:59)."}
+            alarm.time_hhmm = norm_time
         if repeat_days is not None:
             alarm.repeat_days = repeat_days.strip()
         if enabled is not None:
@@ -176,10 +211,10 @@ async def create_reminder(
     if minutes_from_now is not None:
         remind_dt = datetime.now(timezone.utc) + timedelta(minutes=max(1, int(minutes_from_now)))
     elif time_hhmm:
-        parts = time_hhmm.strip().split(":")
-        if len(parts) != 2:
-            return {"error": "time_hhmm must be HH:MM (24-hour)."}
-        hh, mm = int(parts[0]), int(parts[1])
+        norm_time = _normalize_hhmm(time_hhmm)
+        if norm_time is None:
+            return {"error": "time_hhmm must be valid 24-hour HH:MM (00:00 to 23:59)."}
+        hh, mm = (int(p) for p in norm_time.split(":"))
         now_local = datetime.now().astimezone()
         target_local = (now_local + timedelta(days=int(day_offset))).replace(
             hour=hh, minute=mm, second=0, microsecond=0
@@ -294,12 +329,17 @@ async def add_todo(
     prio = priority.lower().strip()
     if prio not in {"low", "medium", "high"}:
         prio = "medium"
+    parsed_due: datetime | None = None
+    if due_at_iso is not None:
+        parsed_due = _parse_iso_dt(due_at_iso)
+        if parsed_due is None:
+            return {"error": "Invalid due_at_iso format."}
     with SessionLocal() as db:
         task = Task(
             title=title.strip(),
             description=description.strip() if description else None,
             priority=prio,
-            due_at=_parse_iso_dt(due_at_iso),
+            due_at=parsed_due,
             completed=False,
         )
         db.add(task)
@@ -352,12 +392,17 @@ async def remove_todo(todo_id: int) -> dict[str, Any]:
 
 async def _return_home_after_strike_anim() -> None:
     """Wait 3 seconds for Pygame strike-through animation, then return to Home."""
-    await asyncio.sleep(3.0)
-    await ws_manager.broadcast(
-        "ui_navigate",
-        {"page": "home", "action": "open"},
-        channels=["display", "app"],
-    )
+    try:
+        await asyncio.sleep(3.0)
+        await ws_manager.broadcast(
+            "ui_navigate",
+            {"page": "home", "action": "open"},
+            channels=["display", "app"],
+        )
+    except asyncio.CancelledError:
+        return
+    except Exception as exc:
+        logger.debug("Post-strike home navigation failed: %s", exc)
 
 
 async def trigger_todo_complete_animation_and_delete(todo_id: int, title: str) -> None:
@@ -372,7 +417,9 @@ async def trigger_todo_complete_animation_and_delete(todo_id: int, title: str) -
         {"todo_id": todo_id, "title": title, "duration_seconds": 3.0},
         channels=["display", "app"],
     )
-    asyncio.create_task(_return_home_after_strike_anim())
+    task = asyncio.create_task(_return_home_after_strike_anim())
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
 
 
 async def mark_todo_complete(todo_id: int, completed: bool = True) -> dict[str, Any]:
@@ -406,38 +453,44 @@ async def update_todo(
     due_at_iso: str | None = None,
 ) -> dict[str, Any]:
     """Update fields on an existing to-do task (completing deletes it after 3s animation)."""
+    completed_title: str | None = None
     with SessionLocal() as db:
         task = db.get(Task, todo_id)
         if task is None:
             return {"error": f"Todo id={todo_id} not found."}
         if completed is True:
-            task_title = title.strip() if title is not None else task.title
+            completed_title = title.strip() if title is not None else task.title
             db.delete(task)
             db.commit()
-            await _broadcast_snapshot("tasks_updated")
-            await trigger_todo_complete_animation_and_delete(todo_id, task_title)
-            return {
-                "status": "completed_and_deleted",
-                "todo": {"id": todo_id, "title": task_title, "completed": True, "deleted": True},
+        else:
+            if title is not None:
+                task.title = title.strip()
+            if priority is not None and priority.lower().strip() in {"low", "medium", "high"}:
+                task.priority = priority.lower().strip()
+            if description is not None:
+                task.description = description.strip()
+            if completed is not None:
+                task.completed = bool(completed)
+            if due_at_iso is not None:
+                parsed_due = _parse_iso_dt(due_at_iso)
+                if parsed_due is None:
+                    return {"error": "Invalid due_at_iso format."}
+                task.due_at = parsed_due
+            db.commit()
+            db.refresh(task)
+            result = {
+                "id": task.id,
+                "title": task.title,
+                "priority": task.priority,
+                "completed": task.completed,
+                "due_at": task.due_at.isoformat() if task.due_at else None,
             }
-        if title is not None:
-            task.title = title.strip()
-        if priority is not None and priority.lower().strip() in {"low", "medium", "high"}:
-            task.priority = priority.lower().strip()
-        if description is not None:
-            task.description = description.strip()
-        if completed is not None:
-            task.completed = bool(completed)
-        if due_at_iso is not None:
-            task.due_at = _parse_iso_dt(due_at_iso)
-        db.commit()
-        db.refresh(task)
-        result = {
-            "id": task.id,
-            "title": task.title,
-            "priority": task.priority,
-            "completed": task.completed,
-            "due_at": task.due_at.isoformat() if task.due_at else None,
+    if completed_title is not None:
+        await _broadcast_snapshot("tasks_updated")
+        await trigger_todo_complete_animation_and_delete(todo_id, completed_title)
+        return {
+            "status": "completed_and_deleted",
+            "todo": {"id": todo_id, "title": completed_title, "completed": True, "deleted": True},
         }
     await _broadcast_snapshot("tasks_updated")
     return {"status": "updated", "todo": result}
@@ -786,6 +839,7 @@ async def change_ui_theme(theme: str) -> dict[str, Any]:
         {"ui_theme": norm},
         channels=["display", "app"],
     )
+    await _broadcast_snapshot("state_snapshot")
     return {"status": "updated", "ui_theme": norm}
 
 
@@ -1352,6 +1406,14 @@ OPENAI_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "reset_stopwatch",
             "description": "Reset/stop the stopwatch.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "stop_stopwatch",
+            "description": "Stop and reset the stopwatch.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
