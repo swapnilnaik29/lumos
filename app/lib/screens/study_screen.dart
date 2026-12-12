@@ -64,13 +64,17 @@ class _StudyScreenState extends State<StudyScreen> {
         final snap = widget.api.snapshot;
         final mode = snap?['mode'] as String? ?? 'normal';
         final effPosture = snap?['effective_posture_enabled'] as bool? ?? false;
-        final vision = snap?['vision'] as Map<String, dynamic>? ?? {};
+        final cameraConnected = snap?['camera_connected'] as bool? ?? false;
+        final vision = widget.api.vision;
         final sessionInfo = snap?['session'] as Map<String, dynamic>? ?? {};
         final activeSession = sessionInfo['active_session'] as Map<String, dynamic>?;
 
-        final present = vision['presence'] == true;
-        final postureState = (vision['posture_state'] as String? ?? 'unknown').toUpperCase();
-        final attentionState = (vision['attention_state'] as String? ?? 'unknown').toUpperCase();
+        final present = vision?.presence == true;
+        final postureState = (vision?.postureState ?? 'unknown').toUpperCase();
+        final attentionState = (vision?.attentionState ?? 'unknown').toUpperCase();
+        final postureReason = vision?.postureReason;
+        final attentionReason = vision?.attentionReason;
+        final lastGesture = vision?.lastGesture;
 
         String overrideNote = 'Normal mode: posture follows Settings or fist gesture.';
         if (mode == 'study') {
@@ -140,14 +144,27 @@ class _StudyScreenState extends State<StudyScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      'LIVE OBSERVATIONS',
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
-                        color: LumosTheme.muted,
-                        letterSpacing: 0.6,
-                      ),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          'LIVE OBSERVATIONS',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            color: LumosTheme.muted,
+                            letterSpacing: 0.6,
+                          ),
+                        ),
+                        Text(
+                          cameraConnected ? 'Camera Live' : 'Camera Offline',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            color: cameraConnected ? LumosTheme.navy : LumosTheme.coral,
+                          ),
+                        ),
+                      ],
                     ),
                     const SizedBox(height: 10),
                     Row(
@@ -166,6 +183,32 @@ class _StudyScreenState extends State<StudyScreen> {
                                 : (attentionState == 'INATTENTIVE' ? LumosTheme.yellowSoft : LumosTheme.bg)),
                       ],
                     ),
+                    if ((postureState == 'INCORRECT' && postureReason != null && postureReason.isNotEmpty) ||
+                        (attentionState == 'INATTENTIVE' && attentionReason != null && attentionReason.isNotEmpty) ||
+                        (lastGesture != null && lastGesture.isNotEmpty)) ...[
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        children: [
+                          if (postureState == 'INCORRECT' && postureReason != null && postureReason.isNotEmpty)
+                            Text(
+                              'Posture: ${postureReason.replaceAll('_', ' ')}',
+                              style: TextStyle(fontSize: 11, color: LumosTheme.muted),
+                            ),
+                          if (attentionState == 'INATTENTIVE' && attentionReason != null && attentionReason.isNotEmpty)
+                            Text(
+                              'Attention: ${attentionReason.replaceAll('_', ' ')}',
+                              style: TextStyle(fontSize: 11, color: LumosTheme.muted),
+                            ),
+                          if (lastGesture != null && lastGesture.isNotEmpty)
+                            Text(
+                              'Last gesture: ${lastGesture.replaceAll('_', ' ')}',
+                              style: TextStyle(fontSize: 11, color: LumosTheme.muted),
+                            ),
+                        ],
+                      ),
+                    ],
                   ],
                 ),
               ),

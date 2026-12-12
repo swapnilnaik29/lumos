@@ -203,3 +203,25 @@ body {
   border-radius: 6px;
   display: none;
 }
+
+.telemetry-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+  gap: 0.85rem;
+}
+
+.telemetry-item {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.75rem 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.telemetry-sub {
+  font-size: 0.78rem;
+  color: var(--muted);
+  word-break: break-word;
+}

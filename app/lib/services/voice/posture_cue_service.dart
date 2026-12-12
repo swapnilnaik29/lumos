@@ -249,35 +249,40 @@ class PostureCueService extends ChangeNotifier {
     final session = snap['session'] as Map<String, dynamic>? ?? {};
 
     final postureWarning = snap['posture_warning_active'] as bool? ?? false;
+    final postureState = ((vision['posture_state'] as String?) ?? 'unknown').toLowerCase();
     final postureReason = ((vision['posture_reason'] as String?) ?? '').toLowerCase();
+    final attentionState = ((vision['attention_state'] as String?) ?? 'unknown').toLowerCase();
 
     if (mode == 'study') {
       final focusActive = session['focus_active'] as bool? ?? false;
       if (!focusActive) {
         final pauseReason = ((session['pause_reason'] as String?) ?? '').toLowerCase();
+        if (pauseReason == 'user_paused' || pauseReason == 'awaiting_focus_conditions') {
+          return null;
+        }
         if (pauseReason.contains('person_absent')) {
           return 'person_absent';
         }
-        if (pauseReason.contains('inattentive') || pauseReason.contains('attention')) {
+        if (attentionState == 'inattentive' || pauseReason.startsWith('inattentive')) {
           return 'attention_lost';
         }
-        if (pauseReason.contains('posture') || postureWarning) {
+        if (postureWarning || postureState == 'incorrect' || pauseReason.startsWith('posture_incorrect')) {
           return _mapPostureReason(postureReason);
         }
       }
     }
 
-    if (postureWarning) {
+    if (postureWarning || (postureState == 'incorrect' && (snap['effective_posture_enabled'] as bool? ?? false))) {
       return _mapPostureReason(postureReason);
     }
     return null;
   }
 
   String _mapPostureReason(String reason) {
-    if (reason.contains('slouch') || reason.contains('torso')) {
+    if (reason.contains('slouch') || reason.contains('torso') || reason.contains('lean')) {
       return 'posture_slouch';
     }
-    if (reason.contains('head') || reason.contains('neck')) {
+    if (reason.contains('head') || reason.contains('neck') || reason.contains('forward')) {
       return 'posture_head_tilt';
     }
     if (reason.contains('shoulder')) {

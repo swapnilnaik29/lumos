@@ -194,9 +194,16 @@ class AnimationManager:
             total_gif_time = sum(d for _, d in frames) if frames else 2.2
             self._effect_duration = max(2.2, min(5.0, total_gif_time))
             self._effect_label = "NICE!"
-        else:
+        elif animation == "thumbs_up":
+            self._effect_duration = 2.0
+            self._effect_label = "THUMBS UP!"
+        elif animation == "rejected":
             self._effect_duration = 1.2
             self._effect_label = "Unavailable in this mode"
+        else:
+            self._effect_duration = 1.6
+            clean = (status or animation or "Gesture").replace("_", " ").strip().title()
+            self._effect_label = clean or "Gesture"
 
     def trigger_welcome(self, user_name: str) -> None:
         self._effect_type = "welcome"
@@ -327,12 +334,20 @@ class AnimationManager:
                         (cx - chosen.get_width() // 2, cy - chosen.get_height() // 2),
                     )
                 else:
+                    box = pygame.Rect(110, 118, LOGICAL_W - 220, 72)
+                    draw_soft_card(surface, box, color=t.mint_soft, radius=20)
+                    pygame.draw.rect(surface, t.mint, box, width=2, border_radius=20)
                     lbl = fonts.h1.render(self._effect_label, True, t.navy)
-                    surface.blit(lbl, (cx - lbl.get_width() // 2, cy - lbl.get_height() // 2))
+                    surface.blit(lbl, (box.centerx - lbl.get_width() // 2, box.centery - lbl.get_height() // 2))
             elif self._effect_type == "rejected":
                 box = pygame.Rect(95, 132, LOGICAL_W - 190, 44)
                 draw_soft_card(surface, box, color=t.peach_soft, radius=16)
                 lbl = fonts.caption_bold.render(self._effect_label, True, t.navy)
+                surface.blit(lbl, (box.centerx - lbl.get_width() // 2, box.centery - lbl.get_height() // 2))
+            else:
+                box = pygame.Rect(95, 126, LOGICAL_W - 190, 54)
+                draw_soft_card(surface, box, color=t.sky_soft, radius=18)
+                lbl = fonts.body_bold.render(self._effect_label[:30], True, t.navy)
                 surface.blit(lbl, (box.centerx - lbl.get_width() // 2, box.centery - lbl.get_height() // 2))
 
     @staticmethod

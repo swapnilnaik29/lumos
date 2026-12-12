@@ -37,7 +37,14 @@ def build_display_state_snapshot(db: Session) -> dict:
     sess_state = session_engine.get_current_state(db)
     mode = sess_state["mode"]
     eff_posture = sess_state["effective_posture_enabled"]
-    posture_warning = eff_posture and (session_engine.latest_posture_state == "incorrect")
+    cam_stats = camera_ingestion.get_stats()
+    camera_connected = bool(cam_stats.get("connected", False))
+    vision_snap = session_engine.get_vision_snapshot()
+    posture_warning = (
+        camera_connected
+        and eff_posture
+        and (vision_snap["posture_state"] == "incorrect")
+    )
 
     active_sess = sess_state["active_session"]
     active_sess_out = (
@@ -57,16 +64,16 @@ def build_display_state_snapshot(db: Session) -> dict:
     )
 
     vision_out = VisionObservationOut(
-        presence=session_engine.latest_presence,
-        posture_state=session_engine.latest_posture_state,
-        posture_reason=session_engine.latest_posture_reason,
-        posture_quality=session_engine.latest_posture_quality,
-        attention_state=session_engine.latest_attention_state,
-        attention_reason=session_engine.latest_attention_reason,
-        last_gesture=session_engine.latest_gesture,
-        last_gesture_status=session_engine.latest_gesture_status,
-        inference_latency_ms=session_engine.latest_inference_ms,
-        updated_at=session_engine.latest_vision_updated_at,
+        presence=vision_snap["presence"],
+        posture_state=vision_snap["posture_state"],
+        posture_reason=vision_snap["posture_reason"],
+        posture_quality=vision_snap["posture_quality"],
+        attention_state=vision_snap["attention_state"],
+        attention_reason=vision_snap["attention_reason"],
+        last_gesture=vision_snap["last_gesture"],
+        last_gesture_status=vision_snap["last_gesture_status"],
+        inference_latency_ms=vision_snap["inference_latency_ms"],
+        updated_at=vision_snap["updated_at"],
     )
 
     weather = get_latest_weather(db)
@@ -95,8 +102,10 @@ def build_display_state_snapshot(db: Session) -> dict:
             "posture_percent": analytics["posture_percent"],
             "attention_percent": analytics["attention_percent"],
         },
-        camera_connected=camera_ingestion.is_connected(),
-        camera_fps=camera_ingestion.get_fps(),
+        camera_connected=camera_connected,
+        camera_fps=float(cam_stats.get("received_fps", cam_stats.get("fps", 0.0))),
+        vision_backend=str(cam_stats.get("vision_backend", "unknown")),
+        detectors_active=bool(cam_stats.get("detectors_active", False)),
         desk_timer=desk_timer_service.to_dict(),
     )
     return snapshot.model_dump(mode="json")

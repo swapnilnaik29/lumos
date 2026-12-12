@@ -41,6 +41,45 @@
 
     <section class="card">
       <div class="card-header">
+        <h2>Vision &amp; Frame Queue Telemetry</h2>
+        <span class="hint" id="visionModeHint">Live detector output and bounded queue backpressure</span>
+      </div>
+      <div class="telemetry-grid">
+        <div class="telemetry-item">
+          <span class="label">Vision Backend</span>
+          <strong id="visionBackend" class="badge badge-muted">--</strong>
+          <span id="visionModels" class="telemetry-sub">Pose: -- | Hands: --</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="label">Frame Queue</span>
+          <strong id="queueStatus" class="badge badge-muted">0 / --</strong>
+          <span id="queueDetail" class="telemetry-sub">Overload drops: 0 | Peak: 0</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="label">Presence</span>
+          <strong id="visionPresence" class="badge badge-muted">--</strong>
+          <span id="visionMode" class="telemetry-sub">Mode: --</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="label">Posture</span>
+          <strong id="visionPosture" class="badge badge-muted">--</strong>
+          <span id="visionPostureDetail" class="telemetry-sub">--</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="label">Attention</span>
+          <strong id="visionAttention" class="badge badge-muted">--</strong>
+          <span id="visionAttentionDetail" class="telemetry-sub">--</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="label">Last Gesture</span>
+          <strong id="visionGesture" class="badge badge-muted">None</strong>
+          <span id="visionGestureDetail" class="telemetry-sub">--</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
         <h2>Live Camera Feed</h2>
         <span class="hint" id="feedHint">Streaming from active camera source</span>
       </div>

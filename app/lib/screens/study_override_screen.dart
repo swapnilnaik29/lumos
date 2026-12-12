@@ -23,6 +23,13 @@ class StudyOverrideScreen extends StatelessWidget {
 
   String? _pauseDetail(Map<String, dynamic> snap, Map<String, dynamic> sess) {
     if (sess['mode'] != 'study' || sess['focus_active'] == true) return null;
+    final pauseReason = (sess['pause_reason'] as String? ?? '').trim();
+    if (pauseReason == 'user_paused') {
+      return 'Session paused by user.';
+    }
+    if (snap['camera_connected'] == false) {
+      return 'Camera disconnected — waiting for video feed.';
+    }
     final vision = snap['vision'] as Map<String, dynamic>? ?? {};
     if (vision['presence'] != true) {
       return 'Person absent — return to your desk to resume.';
@@ -31,9 +38,17 @@ class StudyOverrideScreen extends StatelessWidget {
       final r = (vision['posture_reason'] ?? 'sit upright').toString().replaceAll('_', ' ');
       return 'Bad posture detected: $r.';
     }
-    if (vision['attention_state'] != 'attentive') {
+    if (vision['attention_state'] == 'inattentive') {
       final r = (vision['attention_reason'] ?? 'look toward desk').toString().replaceAll('_', ' ');
       return 'Attention lost: $r.';
+    }
+    if (vision['attention_state'] != 'attentive') {
+      final r = (vision['attention_reason'] ?? 'face not visible').toString().replaceAll('_', ' ');
+      return 'Attention paused: $r.';
+    }
+    if (vision['posture_state'] != 'correct') {
+      final r = (vision['posture_reason'] ?? 'align shoulders').toString().replaceAll('_', ' ');
+      return 'Posture check: $r.';
     }
     return 'Waiting for posture & attention conditions.';
   }

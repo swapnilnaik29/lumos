@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import OrderedDict
 import json
 import logging
@@ -75,23 +76,35 @@ async def get_cached_voice_cues(name: str | None = None) -> dict[str, Any]:
     speaker = settings.sarvam_tts_speaker
     texts = _build_cue_texts(user_name)
     cues: dict[str, str] = {}
+    missing: list[tuple[str, str, tuple[str, str, str]]] = []
 
     for key, text in texts.items():
         cache_key = (key, user_name, speaker)
         if cache_key in _CUE_AUDIO_CACHE:
             _CUE_AUDIO_CACHE.move_to_end(cache_key)
             cues[key] = _CUE_AUDIO_CACHE[cache_key]
-            continue
-        try:
+        else:
+            missing.append((key, text, cache_key))
+
+    if missing:
+        async def _synth_one(key: str, text: str) -> tuple[str, str]:
             tts_res = await tts_service.synthesize(text, language_code="en-IN")
-            b64 = tts_res.get("audio_base64") or ""
+            return key, (tts_res.get("audio_base64") or "")
+
+        results = await asyncio.gather(
+            *(_synth_one(k, t) for k, t, _ in missing),
+            return_exceptions=True,
+        )
+        for (key, _text, cache_key), res in zip(missing, results):
+            if isinstance(res, BaseException):
+                logger.warning("Failed to synthesize cue %s: %s", key, res)
+                continue
+            _, b64 = res
             if b64:
                 _CUE_AUDIO_CACHE[cache_key] = b64
                 if len(_CUE_AUDIO_CACHE) > _MAX_CUE_CACHE_ENTRIES:
                     _CUE_AUDIO_CACHE.popitem(last=False)
                 cues[key] = b64
-        except Exception as exc:
-            logger.warning("Failed to synthesize cue %s: %s", key, exc)
 
     return {
         "user_name": user_name,

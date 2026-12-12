@@ -95,6 +95,40 @@ class SessionFocusEngine:
         with self._lock:
             return self._mode == "study"
 
+    def record_gesture(self, gesture: str, status: str) -> None:
+        """Thread-safely record latest recognized gesture and status."""
+        with self._lock:
+            self.latest_gesture = gesture
+            self.latest_gesture_status = status
+
+    def get_vision_snapshot(self) -> dict:
+        """Return a thread-safe, consistent snapshot of latest vision fields."""
+        with self._lock:
+            return {
+                "presence": self.latest_presence,
+                "posture_state": self.latest_posture_state,
+                "posture_reason": self.latest_posture_reason,
+                "posture_quality": self.latest_posture_quality,
+                "attention_state": self.latest_attention_state,
+                "attention_reason": self.latest_attention_reason,
+                "last_gesture": self.latest_gesture,
+                "last_gesture_status": self.latest_gesture_status,
+                "inference_latency_ms": self.latest_inference_ms,
+                "updated_at": self.latest_vision_updated_at,
+            }
+
+    def sync_posture_setting(self, db: Session) -> None:
+        """Immediately reflect posture enable/disable changes without waiting for next frame."""
+        with self._lock:
+            eff_posture = self.get_effective_posture_enabled(db)
+            if not eff_posture:
+                now = self._utcnow()
+                self._close_open_posture_event(db, now)
+                self.latest_posture_state = "unknown"
+                self.latest_posture_reason = "posture_disabled"
+                self.latest_posture_quality = 0.0
+                db.commit()
+
     def start_session(
         self,
         db: Session,
@@ -184,6 +218,9 @@ class SessionFocusEngine:
                     seg.ended_at = now
 
             self._close_open_focus_interval(db, now)
+            self._close_open_attention_event(db, now)
+            self._close_open_posture_event(db, now)
+            self._close_open_presence_interval(db, now)
 
             self._mode = "normal"
             self._active_session_id = None
@@ -197,8 +234,16 @@ class SessionFocusEngine:
             self._pause_reason = None
             self._manual_paused = False
             self._paused_at = None
+            self.latest_attention_state = "unknown"
+            self.latest_attention_reason = "attention_disabled"
+
+            if not self.get_effective_posture_enabled(db):
+                self.latest_posture_state = "unknown"
+                self.latest_posture_reason = "posture_disabled"
+                self.latest_posture_quality = 0.0
 
             db.commit()
+            self._last_db_commit_at = now
             if session is not None:
                 db.refresh(session)
                 logger.info(
@@ -351,13 +396,39 @@ class SessionFocusEngine:
             return {"mode_changed": mode_changed, "focus_changed": focus_changed}
 
     def tick(self, db: Session) -> bool:
-        """Advance timers and Pomodoro transitions. Returns True if mode/phase changed."""
+        """Advance timers, expire stale camera observations, and evaluate Pomodoro transitions.
+
+        Returns True if mode, focus, or stale-vision state changed.
+        """
+        settings = get_settings()
         with self._lock:
             now = self._utcnow()
             changed = self._tick_locked(db, now)
-            self._evaluate_focus_gate_locked(db, now)
+
+            # Expire stale vision observations when camera stops sending frames
+            stale_changed = False
+            if self.latest_vision_updated_at is not None:
+                age = (now - self._as_utc(self.latest_vision_updated_at)).total_seconds()
+                if age > settings.camera_stale_seconds and (
+                    self.latest_presence
+                    or self.latest_posture_state != "unknown"
+                    or self.latest_attention_state != "unknown"
+                ):
+                    self.latest_presence = False
+                    self.latest_posture_state = "unknown"
+                    self.latest_posture_reason = "camera_inactive"
+                    self.latest_posture_quality = 0.0
+                    self.latest_attention_state = "unknown"
+                    self.latest_attention_reason = "camera_inactive"
+                    self._close_open_presence_interval(db, now)
+                    self._close_open_posture_event(db, now)
+                    self._close_open_attention_event(db, now)
+                    stale_changed = True
+
+            focus_changed = self._evaluate_focus_gate_locked(db, now)
             db.commit()
-            return changed
+            self._last_db_commit_at = now
+            return changed or stale_changed or focus_changed
 
     def _tick_locked(self, db: Session, now: datetime) -> bool:
         if self._active_session_id is None or self._last_tick_at is None or self._manual_paused:
@@ -426,12 +497,19 @@ class SessionFocusEngine:
             planned = float(break_min * 60)
 
             self._close_open_focus_interval(db, now)
+            self._close_open_posture_event(db, now)
+            self._close_open_attention_event(db, now)
             self._focus_active = False
             self._pause_reason = "break_mode"
             self._mode = "break"
             self._current_phase = next_phase
             self._phase_started_at = now
             self._phase_planned_seconds = planned
+            self.latest_posture_state = "unknown"
+            self.latest_posture_reason = "posture_disabled"
+            self.latest_posture_quality = 0.0
+            self.latest_attention_state = "unknown"
+            self.latest_attention_reason = "attention_disabled"
 
             new_seg = SessionSegment(
                 session_id=session.id,
@@ -581,6 +659,17 @@ class SessionFocusEngine:
         self._open_presence_interval_id = new_int.id
         self._last_presence_key = key
 
+    def _close_open_presence_interval(self, db: Session, now: datetime) -> None:
+        if self._open_presence_interval_id is not None:
+            prev = db.get(PresenceInterval, self._open_presence_interval_id)
+            if prev is not None and prev.ended_at is None:
+                prev.ended_at = now
+                prev.duration_seconds = max(
+                    0.0, (now - self._as_utc(prev.started_at)).total_seconds()
+                )
+            self._open_presence_interval_id = None
+            self._last_presence_key = None
+
     def _update_posture_event(
         self,
         db: Session,
@@ -679,6 +768,12 @@ class SessionFocusEngine:
 
             new_val = (not profile.normal_posture_enabled) if enable is None else enable
             profile.normal_posture_enabled = new_val
+            if not new_val:
+                now = self._utcnow()
+                self._close_open_posture_event(db, now)
+                self.latest_posture_state = "unknown"
+                self.latest_posture_reason = "posture_disabled"
+                self.latest_posture_quality = 0.0
             db.commit()
             msg = "posture_enabled" if new_val else "posture_disabled"
             self.latest_gesture = "posture_toggle" if enable is None else ("posture_on" if new_val else "posture_off")

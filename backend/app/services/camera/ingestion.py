@@ -1,11 +1,14 @@
-"""Latest-frame-priority camera ingestion buffer and rolling performance metrics.
+"""Bounded drop-oldest camera frame ingestion queue and rolling performance telemetry.
 
-NOT a FIFO queue:
-- Maintains at most ONE pending complete, validated JPEG frame.
-- Newly arriving complete frames atomically replace any older pending frame.
+Backpressure & real-time guarantees:
+- Thread-safe bounded deque (`camera_frame_queue_size`, default 4) so burst traffic
+  never grows memory unbounded and never blocks HTTP, TCP, or UDP frame ingestion.
+- Drop-oldest / keep-newest semantics on overload: when full, the oldest frame is
+  evicted immediately and tracked in `frames_dropped_overload`.
+- `pop_latest()` lets the vision worker jump directly to the newest frame with zero
+  stale latency buildup (discarding superseded queued frames cleanly).
 - Protects against out-of-order frames, 32-bit sequence rollover, and camera reconnects.
 - Computes rolling-window FPS (never poisoned by past disconnects or stale timestamps).
-- Never blocks reception on vision inference.
 """
 
 from __future__ import annotations
@@ -23,6 +26,8 @@ logger = logging.getLogger("lumos.camera.ingestion")
 
 FPS_WINDOW_SECONDS = 3.0
 RECONNECT_SEQ_RESET_SECONDS = 2.0
+OVERLOAD_INDICATOR_WINDOW_SECONDS = 3.0
+DEFAULT_FRAME_QUEUE_CAPACITY = 4
 
 
 @dataclass
@@ -56,11 +61,18 @@ def is_newer_sequence(seq: int, prev_seq: int) -> bool:
 
 
 class CameraIngestionService:
-    """Thread-safe latest-frame-priority slot (capacity 1) and rolling telemetry."""
+    """Thread-safe bounded drop-oldest frame queue and rolling camera/vision telemetry."""
 
     def __init__(self, max_queue_size: int | None = None) -> None:
         self._cond = threading.Condition()
-        self._latest_frame: FramePacket | None = None
+        if max_queue_size is None:
+            settings = get_settings()
+            configured = getattr(settings, "camera_frame_queue_size", DEFAULT_FRAME_QUEUE_CAPACITY)
+            self._queue_capacity: int = max(1, int(configured))
+        else:
+            self._queue_capacity = max(1, int(max_queue_size))
+
+        self._queue: deque[FramePacket] = deque()
         self._latest_jpeg: bytes | None = None
         self._frame_version: int = 0
         self._active_device_id: str | None = None
@@ -68,6 +80,13 @@ class CameraIngestionService:
         self._total_received: int = 0
         self._total_dropped: int = 0
         self._total_processed: int = 0
+        self._frames_queued: int = 0
+        self._frames_dropped_overload: int = 0
+        self._frames_dropped_stale_seq: int = 0
+        self._frames_dropped_superseded: int = 0
+        self._peak_queue_depth: int = 0
+        self._last_overload_mono: float | None = None
+
         self._last_seq_by_device: dict[str, int] = {}
         self._last_received_by_device: dict[str, float] = {}
         self._last_received_monotonic: float | None = None
@@ -106,7 +125,30 @@ class CameraIngestionService:
             "tcp_frames_received": 0,
             "tcp_bind_error": None,
         }
+        # Vision detector backend & sync backpressure status updated by VisionPipeline
+        self._vision_stats: dict = {
+            "vision_backend": "initializing",
+            "detectors_active": False,
+            "pose_model_loaded": False,
+            "hand_model_loaded": False,
+            "vision_sync_dropped": 0,
+        }
         self._last_perf_log_mono: float = 0.0
+
+    @property
+    def queue_capacity(self) -> int:
+        with self._cond:
+            return self._queue_capacity
+
+    def configure_queue_capacity(self, capacity: int) -> None:
+        """Update bounded queue capacity safely, dropping oldest excess frames if shrunk."""
+        new_cap = max(1, int(capacity))
+        with self._cond:
+            self._queue_capacity = new_cap
+            while len(self._queue) > self._queue_capacity:
+                self._queue.popleft()
+                self._total_dropped += 1
+                self._frames_dropped_overload += 1
 
     def update_udp_stats(self, udp_stats: dict) -> None:
         with self._cond:
@@ -115,6 +157,10 @@ class CameraIngestionService:
     def update_stream_server_stats(self, stream_stats: dict) -> None:
         with self._cond:
             self._stream_stats.update(stream_stats)
+
+    def update_vision_status(self, vision_stats: dict) -> None:
+        with self._cond:
+            self._vision_stats.update(vision_stats)
 
     def reset_device_sequence(self, device_id: str) -> None:
         """Reset tracked sequence for a device (e.g. on fresh TCP reconnect)."""
@@ -130,7 +176,7 @@ class CameraIngestionService:
         client_timestamp: float,
         receive_ms: float = 0.0,
     ) -> tuple[bool, bool]:
-        """Validate JPEG and replace any older pending frame (non-blocking)."""
+        """Validate JPEG and enqueue into bounded drop-oldest queue (non-blocking)."""
         if not _is_valid_jpeg_bytes(jpeg_bytes):
             logger.warning("Rejected invalid JPEG frame seq=%s from device=%s", sequence, device_id)
             return False, False
@@ -157,17 +203,22 @@ class CameraIngestionService:
             ):
                 stale_seq = True
                 self._total_dropped += 1
+                self._frames_dropped_stale_seq += 1
             else:
                 if sequence > 0:
                     self._last_seq_by_device[device_id] = sequence
                 self._last_received_by_device[device_id] = now_mono
 
-                if self._latest_frame is not None:
+                # Drop-oldest backpressure when bounded queue is at capacity
+                while len(self._queue) >= self._queue_capacity:
+                    self._queue.popleft()
                     self._total_dropped += 1
+                    self._frames_dropped_overload += 1
+                    self._last_overload_mono = now_mono
                     dropped_previous = True
 
                 q_ms = (time.perf_counter() - t_q0) * 1000.0
-                self._latest_frame = FramePacket(
+                pkt = FramePacket(
                     device_id=device_id,
                     sequence=sequence,
                     client_timestamp=client_timestamp,
@@ -177,6 +228,12 @@ class CameraIngestionService:
                     receive_ms=receive_ms,
                     queue_insert_ms=q_ms,
                 )
+                self._queue.append(pkt)
+                self._frames_queued += 1
+                depth = len(self._queue)
+                if depth > self._peak_queue_depth:
+                    self._peak_queue_depth = depth
+
                 self._latest_jpeg = jpeg_bytes
                 self._frame_version += 1
                 self._active_device_id = device_id
@@ -192,22 +249,34 @@ class CameraIngestionService:
 
         return True, dropped_previous
 
-    def pop_next(self, timeout: float = 0.2) -> FramePacket | None:
-        """Wait on condition variable for newest pending frame and pop atomically."""
+    def pop_next(self, timeout: float = 0.2, latest_only: bool = False) -> FramePacket | None:
+        """Wait for a queued frame.
+
+        - `latest_only=False`: pops the oldest buffered frame (FIFO within bounded queue).
+        - `latest_only=True`: jumps directly to the newest frame and discards stale older frames.
+        """
         deadline = time.monotonic() + timeout
         with self._cond:
-            while self._latest_frame is None:
+            while not self._queue:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return None
                 self._cond.wait(timeout=remaining)
 
-            pkt = self._latest_frame
-            self._latest_frame = None
-            return pkt
+            if latest_only:
+                pkt = self._queue.pop()
+                skipped = len(self._queue)
+                if skipped > 0:
+                    self._queue.clear()
+                    self._frames_dropped_superseded += skipped
+                    self._total_dropped += skipped
+                return pkt
+
+            return self._queue.popleft()
 
     def pop_latest(self, timeout: float = 0.2) -> FramePacket | None:
-        return self.pop_next(timeout=timeout)
+        """Pop the newest available frame immediately, dropping any stale older queued frames."""
+        return self.pop_next(timeout=timeout, latest_only=True)
 
     def notify_shutdown(self) -> None:
         with self._cond:
@@ -251,18 +320,21 @@ class CameraIngestionService:
         if should_log:
             s = self.get_stats()
             logger.info(
-                "[PERF] RecvFPS: %.1f | InferFPS: %.1f | Replaced: %d | AgeAvg/Max: %.1f/%.1fms | "
-                "Dec: %.1fms | Pose: %.1fms | Hands: %.1fms | Total: %.1fms | UDP_Incomp: %d",
+                "[PERF] RecvFPS: %.1f | InferFPS: %.1f | Q: %d/%d | DropOverload: %d | "
+                "AgeAvg/Max: %.1f/%.1fms | Dec: %.1fms | Pose: %.1fms | Hands: %.1fms | "
+                "Total: %.1fms | Backend: %s",
                 s["received_fps"],
                 s["processed_fps"],
-                s["total_dropped"],
+                s["queue_depth"],
+                s["queue_capacity"],
+                s["frames_dropped_overload"],
                 s["avg_frame_age_ms"],
                 s["max_frame_age_ms"],
                 s["avg_decode_ms"],
                 s["avg_pose_ms"],
                 s["avg_hands_ms"],
                 s["avg_total_latency_ms"],
-                s["udp_incomplete_frames"],
+                s["vision_backend"],
             )
 
     def get_latest_jpeg(self) -> bytes | None:
@@ -286,11 +358,7 @@ class CameraIngestionService:
         now_mono: float | None = None,
         stale_seconds: float | None = None,
     ) -> float:
-        """Compute rolling-window FPS over the last FPS_WINDOW_SECONDS.
-
-        Prevents stale timestamps from past disconnects from dragging FPS down
-        to 1-2 FPS on reconnect, and drops cleanly to 0.0 when camera is stale.
-        """
+        """Compute rolling-window FPS over the last FPS_WINDOW_SECONDS."""
         if len(ts_deque) < 2:
             return 0.0
         now = now_mono if now_mono is not None else time.monotonic()
@@ -298,7 +366,6 @@ class CameraIngestionService:
             return 0.0
 
         cutoff = now - FPS_WINDOW_SECONDS
-        # Prune expired timestamps from the left in O(k)
         while len(ts_deque) > 2 and ts_deque[0] < cutoff:
             ts_deque.popleft()
 
@@ -342,6 +409,14 @@ class CameraIngestionService:
             proc_fps = self._calc_fps(self._recent_proc_ts, now_mono=now_mono, stale_seconds=stale_sec)
             total = self._total_received + self._total_dropped
             drop_pct = round((self._total_dropped / total) * 100.0, 1) if total > 0 else 0.0
+            q_depth = len(self._queue)
+            overload_active = (
+                q_depth >= self._queue_capacity
+                or (
+                    self._last_overload_mono is not None
+                    and (now_mono - self._last_overload_mono) <= OVERLOAD_INDICATOR_WINDOW_SECONDS
+                )
+            )
             return {
                 "connected": connected,
                 "active_device_id": self._active_device_id,
@@ -354,7 +429,15 @@ class CameraIngestionService:
                 "total_processed": self._total_processed,
                 "total_dropped": self._total_dropped,
                 "drop_rate_percent": drop_pct,
-                "pending_queue_size": 1 if self._latest_frame is not None else 0,
+                "pending_queue_size": q_depth,
+                "queue_depth": q_depth,
+                "queue_capacity": self._queue_capacity,
+                "peak_queue_depth": self._peak_queue_depth,
+                "frames_queued": self._frames_queued,
+                "frames_dropped_overload": self._frames_dropped_overload,
+                "frames_dropped_stale_seq": self._frames_dropped_stale_seq,
+                "frames_dropped_superseded": self._frames_dropped_superseded,
+                "overload_active": overload_active,
                 "avg_receive_ms": self._avg(self._receive_ms),
                 "avg_queue_insert_ms": self._avg(self._queue_insert_ms),
                 "avg_frame_age_ms": self._avg(self._frame_age_ms),
@@ -370,6 +453,7 @@ class CameraIngestionService:
                 "avg_total_latency_ms": self._avg(self._total_latency_ms),
                 **self._udp_stats,
                 **self._stream_stats,
+                **self._vision_stats,
             }
 
 

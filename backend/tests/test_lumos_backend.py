@@ -124,7 +124,7 @@ def test_qr_pairing_and_reset(client: TestClient) -> None:
 
 
 def test_camera_latest_frame_drops_stale() -> None:
-    svc = CameraIngestionService()
+    svc = CameraIngestionService(max_queue_size=1)
     img = np.zeros((120, 160, 3), dtype=np.uint8)
     ok, buf = cv2.imencode(".jpg", img)
     assert ok
@@ -405,6 +405,10 @@ def test_input_validation_and_canonical_ports(client: TestClient) -> None:
     assert settings.camera_udp_port == 8001
     assert settings.camera_stream_port == 8002
     assert settings.camera_rotate_180 == "esp32"
+    assert settings.camera_frame_queue_size == 4
+    assert settings.vision_model_cache_dir == ".cache/mediapipe"
+    assert settings.vision_auto_download_models is True
+    assert settings.attention_gap_tolerance_seconds == 1.0
 
     # Whitespace-only values rejected with 422
     assert client.put("/api/profile", json={"name": "   "}).status_code == 422
@@ -480,3 +484,90 @@ def test_session_engine_recovers_after_interval_rows_deleted(db_session) -> None
     )
     assert db_session.query(PresenceInterval).count() == 1
     assert db_session.query(PostureEvent).count() == 1
+
+
+def test_downstream_stale_vision_and_posture_toggle_sync(db_session) -> None:
+    from app.models.models import AttentionEvent, PostureEvent, PresenceInterval
+
+    eng = SessionFocusEngine()
+    eng.start_session(db_session, session_type="simple")
+    eng.process_vision_observation(
+        db=db_session,
+        present=True,
+        posture_state="correct",
+        posture_reason=None,
+        posture_quality=0.95,
+        attention_state="attentive",
+        attention_reason=None,
+        inference_ms=10.0,
+    )
+    assert eng.get_current_state(db_session)["focus_active"] is True
+
+    # Simulate camera going stale (> camera_stale_seconds) -> tick must pause focus & close intervals
+    eng.latest_vision_updated_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+    changed = eng.tick(db_session)
+    assert changed is True
+    state = eng.get_current_state(db_session)
+    assert state["focus_active"] is False
+    assert state["pause_reason"] == "person_absent"
+    snap = eng.get_vision_snapshot()
+    assert snap["presence"] is False
+    assert snap["posture_state"] == "unknown"
+    assert snap["attention_state"] == "unknown"
+
+    # Stopping session closes attention/posture/presence intervals and resets attention to disabled
+    eng.stop_session(db_session)
+    assert eng.get_vision_snapshot()["attention_reason"] == "attention_disabled"
+    assert db_session.query(AttentionEvent).filter(AttentionEvent.ended_at.is_(None)).count() == 0
+    assert db_session.query(PostureEvent).filter(PostureEvent.ended_at.is_(None)).count() == 0
+    assert db_session.query(PresenceInterval).filter(PresenceInterval.ended_at.is_(None)).count() == 0
+
+    # Normal mode bad posture -> disabling via fist gesture immediately clears posture_state
+    eng.process_vision_observation(
+        db=db_session,
+        present=True,
+        posture_state="incorrect",
+        posture_reason="head_tilt",
+        posture_quality=0.3,
+        attention_state="unknown",
+        attention_reason="attention_disabled",
+        inference_ms=8.0,
+    )
+    assert eng.get_vision_snapshot()["posture_state"] == "incorrect"
+    ok, _, enabled = eng.apply_posture_gesture(db_session, enable=False)
+    assert ok is True and enabled is False
+    assert eng.get_vision_snapshot()["posture_state"] == "unknown"
+    assert eng.get_vision_snapshot()["posture_reason"] == "posture_disabled"
+
+
+def test_health_exposes_queue_and_detector_fields_and_swipe_updates_gesture(client: TestClient) -> None:
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    data = health.json()
+    for key in (
+        "camera_processed_fps",
+        "camera_queue_depth",
+        "camera_queue_capacity",
+        "camera_frames_dropped_overload",
+        "camera_overload_active",
+        "vision_backend",
+        "detectors_active",
+    ):
+        assert key in data
+
+    swipe = client.post("/swipe", json={"value": 1})
+    assert swipe.status_code == 200
+    disp = client.get("/api/display/state").json()
+    assert disp["vision"]["last_gesture"] == "swipe_right"
+    assert disp["vision"]["last_gesture_status"] == "accepted"
+    assert "vision_backend" in disp and "detectors_active" in disp
+
+    # Disabling normal posture via PUT /api/profile immediately clears bad posture state
+    from app.services.sessions.engine import session_engine
+
+    session_engine.latest_posture_state = "incorrect"
+    session_engine.latest_posture_reason = "slouching_torso"
+    prof = client.put("/api/profile", json={"normal_posture_enabled": False})
+    assert prof.status_code == 200
+    assert session_engine.get_vision_snapshot()["posture_state"] == "unknown"
+    assert client.get("/api/display/state").json()["posture_warning_active"] is False

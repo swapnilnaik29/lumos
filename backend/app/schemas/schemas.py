@@ -25,6 +25,13 @@ class HealthResponse(BaseModel):
     cuda_benchmark_ms: float | None
     camera_connected: bool
     camera_fps: float
+    camera_processed_fps: float = 0.0
+    camera_queue_depth: int = 0
+    camera_queue_capacity: int = 0
+    camera_frames_dropped_overload: int = 0
+    camera_overload_active: bool = False
+    vision_backend: str = "unknown"
+    detectors_active: bool = False
     timestamp: datetime
 
 
@@ -354,6 +361,8 @@ class DisplayStateSnapshot(BaseModel):
     analytics_today: dict[str, Any]
     camera_connected: bool
     camera_fps: float
+    vision_backend: str = "unknown"
+    detectors_active: bool = False
     desk_timer: dict[str, Any] | None = None
 
 

@@ -56,6 +56,8 @@ async def update_profile(
         theme_changed = True
     db.commit()
     db.refresh(profile)
+    if body.normal_posture_enabled is not None:
+        session_engine.sync_posture_setting(db)
 
     if theme_changed:
         await ws_manager.broadcast(

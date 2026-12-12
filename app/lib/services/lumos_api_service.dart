@@ -36,6 +36,17 @@ class LumosApiService extends ChangeNotifier {
   Map<String, dynamic>? _snapshot;
   Map<String, dynamic>? get snapshot => _snapshot;
 
+  VisionObservation? get vision {
+    final raw = _snapshot?['vision'];
+    if (raw is Map<String, dynamic>) {
+      return VisionObservation.fromJson(raw);
+    }
+    return null;
+  }
+
+  Map<String, dynamic>? _lastGestureFeedback;
+  Map<String, dynamic>? get lastGestureFeedback => _lastGestureFeedback;
+
   String _localTheme = 'pastel';
   String get uiTheme => (_snapshot?['ui_theme'] as String?) ?? _localTheme;
 
@@ -253,6 +264,10 @@ class LumosApiService extends ChangeNotifier {
               _localTheme = t;
               notifyListeners();
             }
+          } else if (eventType == 'gesture_feedback' &&
+              payload is Map<String, dynamic>) {
+            _lastGestureFeedback = payload;
+            notifyListeners();
           } else if (eventType == 'pairing_completed' ||
               eventType == 'pairing_reset') {
             fetchSnapshot();

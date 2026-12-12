@@ -72,16 +72,27 @@ def _study_pause_message(snapshot: dict[str, Any] | None) -> str | None:
     sess = snapshot.get("session") or {}
     if sess.get("mode") != "study" or sess.get("focus_active", False):
         return None
+    pause_reason = str(sess.get("pause_reason") or "").strip()
+    if pause_reason == "user_paused":
+        return "Session paused by user"
+    if not snapshot.get("camera_connected", True):
+        return "Camera disconnected — check feed"
     vision = snapshot.get("vision") or {}
     if not vision.get("presence", False):
         return "Person absent — return to desk"
     if vision.get("posture_state") == "incorrect":
         reason = str(vision.get("posture_reason") or "sit upright").replace("_", " ")
         return f"Bad posture: {reason}"
-    if vision.get("attention_state") != "attentive":
+    if vision.get("attention_state") == "inattentive":
         reason = str(vision.get("attention_reason") or "look toward desk").replace("_", " ")
         return f"Attention lost: {reason}"
-    reason = str(sess.get("pause_reason") or "check posture & attention").replace("_", " ")
+    if vision.get("attention_state") != "attentive":
+        reason = str(vision.get("attention_reason") or "face not visible").replace("_", " ")
+        return f"Attention paused: {reason}"
+    if vision.get("posture_state") != "correct":
+        reason = str(vision.get("posture_reason") or "align shoulders").replace("_", " ")
+        return f"Posture check: {reason}"
+    reason = (pause_reason or "check posture & attention").replace("_", " ")
     return reason
 
 
@@ -244,6 +255,9 @@ def main() -> None:
                     elif desk_timer_active:
                         render_desk_timer_override_screen(canvas, fonts, snapshot, connected)
                         render_posture_dot(canvas, snapshot, connected)
+                        posture_warn = bool((snapshot or {}).get("posture_warning_active", False))
+                        posture_reason = ((snapshot or {}).get("vision") or {}).get("posture_reason")
+                        anims.render_overlays(canvas, fonts, posture_warn, posture_reason, not connected)
                     else:
                         is_anim, prog, direction = navigator.transition_progress()
                         scr = navigator.current

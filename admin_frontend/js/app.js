@@ -9,6 +9,18 @@
   const liveFeedEl = document.getElementById("liveFeed");
   const feedOfflineEl = document.getElementById("feedOffline");
   const feedHintEl = document.getElementById("feedHint");
+  const visionBackendEl = document.getElementById("visionBackend");
+  const visionModelsEl = document.getElementById("visionModels");
+  const queueStatusEl = document.getElementById("queueStatus");
+  const queueDetailEl = document.getElementById("queueDetail");
+  const visionPresenceEl = document.getElementById("visionPresence");
+  const visionModeEl = document.getElementById("visionMode");
+  const visionPostureEl = document.getElementById("visionPosture");
+  const visionPostureDetailEl = document.getElementById("visionPostureDetail");
+  const visionAttentionEl = document.getElementById("visionAttention");
+  const visionAttentionDetailEl = document.getElementById("visionAttentionDetail");
+  const visionGestureEl = document.getElementById("visionGesture");
+  const visionGestureDetailEl = document.getElementById("visionGestureDetail");
 
   const STORAGE_KEY = "lumos_admin_backend_url";
   const defaultHost = window.location.hostname || "127.0.0.1";
@@ -134,27 +146,159 @@
       .replace(/>/g, "&gt;");
   }
 
+  function formatLabel(raw) {
+    if (!raw) return "--";
+    return String(raw).replace(/_/g, " ");
+  }
+
+  function renderCameraTelemetry(health, stats) {
+    const src = stats || {};
+    const backendName = src.vision_backend ?? (health && health.vision_backend) ?? null;
+    const detectorsActive = src.detectors_active ?? (health && health.detectors_active);
+
+    if (visionBackendEl) {
+      if (backendName) {
+        visionBackendEl.textContent = detectorsActive
+          ? `${backendName} (Active)`
+          : `${backendName} (Inactive)`;
+        visionBackendEl.className = `badge ${detectorsActive ? "badge-ok" : "badge-danger"}`;
+      } else {
+        visionBackendEl.textContent = "Unknown";
+        visionBackendEl.className = "badge badge-muted";
+      }
+    }
+    if (visionModelsEl) {
+      const poseOk = src.pose_model_loaded;
+      const handOk = src.hand_model_loaded;
+      const poseTxt = poseOk === undefined ? "--" : (poseOk ? "Loaded" : "Off");
+      const handTxt = handOk === undefined ? "--" : (handOk ? "Loaded" : "Off");
+      visionModelsEl.textContent = `Pose: ${poseTxt} | Hands: ${handTxt}`;
+    }
+
+    const qDepth = src.queue_depth ?? (health && health.camera_queue_depth) ?? 0;
+    const qCap = src.queue_capacity ?? (health && health.camera_queue_capacity) ?? "--";
+    const dropsOverload = src.frames_dropped_overload ?? (health && health.camera_frames_dropped_overload) ?? 0;
+    const peakDepth = src.peak_queue_depth ?? 0;
+    const overloadActive = Boolean(src.overload_active);
+
+    if (queueStatusEl) {
+      queueStatusEl.textContent = overloadActive
+        ? `${qDepth} / ${qCap} (Backpressure)`
+        : `${qDepth} / ${qCap}`;
+      queueStatusEl.className = `badge ${
+        overloadActive ? "badge-warn" : (dropsOverload > 0 ? "badge-warn" : "badge-ok")
+      }`;
+    }
+    if (queueDetailEl) {
+      const syncDrops = src.vision_sync_dropped ?? 0;
+      const queuedTotal = src.frames_queued ?? 0;
+      queueDetailEl.textContent = `Overload drops: ${dropsOverload} | Peak: ${peakDepth} | Queued: ${queuedTotal}`
+        + (syncDrops > 0 ? ` | Sync coalesced: ${syncDrops}` : "");
+    }
+  }
+
+  function renderVisionSnapshot(snap) {
+    if (!snap) return;
+    const vision = snap.vision || {};
+    const mode = snap.mode || "normal";
+
+    if (visionPresenceEl) {
+      const present = Boolean(vision.presence);
+      visionPresenceEl.textContent = present ? "Present" : "Absent";
+      visionPresenceEl.className = `badge ${present ? "badge-ok" : "badge-muted"}`;
+    }
+    if (visionModeEl) {
+      const effPos = snap.effective_posture_enabled ? "ON" : "OFF";
+      const effAtt = snap.attention_enabled ? "ON" : "OFF";
+      visionModeEl.textContent = `Mode: ${mode} | Pos: ${effPos} | Att: ${effAtt}`;
+    }
+
+    if (visionPostureEl) {
+      const pState = String(vision.posture_state || "unknown").toLowerCase();
+      visionPostureEl.textContent = pState.toUpperCase();
+      visionPostureEl.className = `badge ${
+        pState === "correct" ? "badge-ok" : (pState === "incorrect" ? "badge-danger" : "badge-muted")
+      }`;
+    }
+    if (visionPostureDetailEl) {
+      const quality = vision.posture_quality != null ? `${Math.round(Number(vision.posture_quality) * 100)}%` : "--";
+      const reason = vision.posture_reason ? formatLabel(vision.posture_reason) : "OK";
+      visionPostureDetailEl.textContent = `Quality: ${quality} | ${reason}`;
+    }
+
+    if (visionAttentionEl) {
+      const aState = String(vision.attention_state || "unknown").toLowerCase();
+      visionAttentionEl.textContent = aState.toUpperCase();
+      visionAttentionEl.className = `badge ${
+        aState === "attentive" ? "badge-ok" : (aState === "inattentive" ? "badge-warn" : "badge-muted")
+      }`;
+    }
+    if (visionAttentionDetailEl) {
+      visionAttentionDetailEl.textContent = vision.attention_reason
+        ? formatLabel(vision.attention_reason)
+        : (snap.attention_enabled ? "Focused on desk" : "Active in study mode");
+    }
+
+    if (visionGestureEl) {
+      const g = vision.last_gesture;
+      visionGestureEl.textContent = g ? formatLabel(g) : "None";
+      visionGestureEl.className = `badge ${g ? "badge-ok" : "badge-muted"}`;
+    }
+    if (visionGestureDetailEl) {
+      const st = vision.last_gesture_status ? formatLabel(vision.last_gesture_status) : "Waiting for gesture";
+      const lat = vision.inference_latency_ms != null
+        ? ` | ${Number(vision.inference_latency_ms).toFixed(1)} ms`
+        : "";
+      visionGestureDetailEl.textContent = `${st}${lat}`;
+    }
+  }
+
+  function resetTelemetryOffline() {
+    if (visionBackendEl) {
+      visionBackendEl.textContent = "Offline";
+      visionBackendEl.className = "badge badge-danger";
+    }
+    if (visionModelsEl) visionModelsEl.textContent = "Pose: -- | Hands: --";
+    if (queueStatusEl) {
+      queueStatusEl.textContent = "-- / --";
+      queueStatusEl.className = "badge badge-muted";
+    }
+    if (queueDetailEl) queueDetailEl.textContent = "Backend unreachable";
+  }
+
   async function fetchHealthAndDevices(forceRestartFeed = false) {
     try {
-      const [hResp, dResp] = await Promise.all([
+      const [hResp, dResp, sResp, stResp] = await Promise.all([
         fetch(`${baseUrl}/api/health`),
         fetch(`${baseUrl}/api/devices`),
+        fetch(`${baseUrl}/api/v1/camera/stats`).catch(() => null),
+        fetch(`${baseUrl}/api/display/state`).catch(() => null),
       ]);
+      let healthData = null;
+      let statsData = null;
+      if (sResp && sResp.ok) {
+        statsData = await sResp.json();
+      }
       if (hResp.ok) {
-        const h = await hResp.json();
-        const fpsVal = Number(h.camera_fps || 0).toFixed(1);
-        camStatusEl.textContent = h.camera_connected
-          ? `Connected (${fpsVal} FPS)`
+        healthData = await hResp.json();
+        const fpsVal = Number(healthData.camera_fps || 0).toFixed(1);
+        const procFps = statsData && statsData.processed_fps != null
+          ? Number(statsData.processed_fps).toFixed(1)
+          : (healthData.camera_processed_fps != null ? Number(healthData.camera_processed_fps).toFixed(1) : null);
+        camStatusEl.textContent = healthData.camera_connected
+          ? (procFps !== null ? `Connected (${fpsVal} in / ${procFps} proc FPS)` : `Connected (${fpsVal} FPS)`)
           : "Disconnected";
-        camStatusEl.className = `badge ${h.camera_connected ? "badge-ok" : "badge-danger"}`;
+        camStatusEl.className = `badge ${healthData.camera_connected ? "badge-ok" : "badge-danger"}`;
 
-        const devLabel = String(h.inference_device || "unknown").toUpperCase();
-        const benchMs = h.inference_device === "cuda" && h.cuda_benchmark_ms != null
-          ? Number(h.cuda_benchmark_ms).toFixed(1)
-          : Number(h.cpu_benchmark_ms || 0).toFixed(1);
+        const devLabel = String(healthData.inference_device || "unknown").toUpperCase();
+        const benchMs = healthData.inference_device === "cuda" && healthData.cuda_benchmark_ms != null
+          ? Number(healthData.cuda_benchmark_ms).toFixed(1)
+          : Number(healthData.cpu_benchmark_ms || 0).toFixed(1);
         infDeviceEl.textContent = `${devLabel} (${benchMs} ms)`;
 
-        if (h.camera_connected) {
+        renderCameraTelemetry(healthData, statsData);
+
+        if (healthData.camera_connected) {
           startVideoFeed(forceRestartFeed);
         } else {
           stopVideoFeed("Waiting for camera frames...");
@@ -163,7 +307,12 @@
         camStatusEl.textContent = `Backend Error (${hResp.status})`;
         camStatusEl.className = "badge badge-danger";
         infDeviceEl.textContent = "--";
+        resetTelemetryOffline();
         stopVideoFeed("Backend health check failed");
+      }
+      if (stResp && stResp.ok) {
+        const snap = await stResp.json();
+        renderVisionSnapshot(snap);
       }
       if (dResp.ok) {
         const devices = await dResp.json();
@@ -178,6 +327,7 @@
       camStatusEl.textContent = "Backend Offline";
       camStatusEl.className = "badge badge-danger";
       infDeviceEl.textContent = "--";
+      resetTelemetryOffline();
       stopVideoFeed("Backend unreachable — retrying...");
     }
   }
@@ -390,5 +540,5 @@
 
   fetchHealthAndDevices();
   connectWs();
-  setInterval(() => fetchHealthAndDevices(false), 5000);
+  setInterval(() => fetchHealthAndDevices(false), 3000);
 })();

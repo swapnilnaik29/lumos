@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.database.session import get_db
 from app.services.display_state import build_display_state_snapshot
+from app.services.sessions.engine import session_engine
 from app.services.synchronization.ws_manager import ws_manager
 
 router = APIRouter(prefix="/api/display", tags=["display"])
@@ -50,9 +51,10 @@ async def swipe_display(
         raise HTTPException(status_code=400, detail="Expected 0 (left) or 1 (right).")
 
     swipe_dir = "left" if code == 0 else "right"
+    session_engine.record_gesture(f"swipe_{swipe_dir}", "accepted")
     await ws_manager.broadcast(
         "gesture_navigation",
-        {"direction": swipe_dir, "source": "api_swipe"},
+        {"direction": swipe_dir, "gesture": f"swipe_{swipe_dir}", "source": "api_swipe"},
         channels=["display", "app"],
     )
     return {"status": "ok", "code": code, "direction": swipe_dir}

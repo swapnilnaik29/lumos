@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     default_device_name: str = "LUMOS Desk Display"
     heartbeat_timeout_seconds: int = 15
     camera_stale_seconds: int = 5
+    camera_frame_queue_size: int = 4
     camera_queue_max_size: int = 16
 
     # Vision & Inference
@@ -40,6 +41,8 @@ class Settings(BaseSettings):
     yolo_pose_model: str = "yolo11n-pose.pt"
     vision_fps_target: int = 10
     enable_gpu_benchmark: bool = True
+    vision_model_cache_dir: str = ".cache/mediapipe"
+    vision_auto_download_models: bool = True
 
     # Posture thresholds
     posture_head_tilt_max_deg: float = 18.0
@@ -52,6 +55,7 @@ class Settings(BaseSettings):
     attention_yaw_max_deg: float = 28.0
     attention_pitch_max_deg: float = 22.0
     attention_hysteresis_frames: int = 3
+    attention_gap_tolerance_seconds: float = 1.0
 
     # Presence thresholds
     presence_timeout_seconds: float = 4.0

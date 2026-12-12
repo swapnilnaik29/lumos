@@ -187,3 +187,45 @@ class AnalyticsSummary {
     );
   }
 }
+
+class VisionObservation {
+  final bool presence;
+  final String postureState;
+  final String? postureReason;
+  final double postureQuality;
+  final String attentionState;
+  final String? attentionReason;
+  final String? lastGesture;
+  final String? lastGestureStatus;
+  final double inferenceLatencyMs;
+  final String? updatedAt;
+
+  VisionObservation({
+    required this.presence,
+    required this.postureState,
+    this.postureReason,
+    required this.postureQuality,
+    required this.attentionState,
+    this.attentionReason,
+    this.lastGesture,
+    this.lastGestureStatus,
+    required this.inferenceLatencyMs,
+    this.updatedAt,
+  });
+
+  factory VisionObservation.fromJson(Map<String, dynamic> json) {
+    return VisionObservation(
+      presence: json['presence'] == true,
+      postureState: (json['posture_state'] as String?) ?? 'unknown',
+      postureReason: json['posture_reason'] as String?,
+      postureQuality: (json['posture_quality'] as num?)?.toDouble() ?? 0.0,
+      attentionState: (json['attention_state'] as String?) ?? 'unknown',
+      attentionReason: json['attention_reason'] as String?,
+      lastGesture: json['last_gesture'] as String?,
+      lastGestureStatus: json['last_gesture_status'] as String?,
+      inferenceLatencyMs:
+          (json['inference_latency_ms'] as num?)?.toDouble() ?? 0.0,
+      updatedAt: json['updated_at'] as String?,
+    );
+  }
+}

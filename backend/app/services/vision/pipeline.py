@@ -2,14 +2,19 @@
 
 Reads strictly from CameraIngestionService (hardware-independent).
 Processes the latest available frame without backlog:
-- Runs MediaPipe Pose and Hands in parallel across threads (releases GIL in C++).
-- Uses adaptive idle hand-detection scheduling so empty frames don't burn full palm-detector CPU.
+- Uses real MediaPipe Pose + Hand landmark detection out of the box:
+  * Legacy `mp.solutions` when available (MediaPipe <= 0.10.21)
+  * Modern `mp.tasks.vision` PoseLandmarker + HandLandmarker (MediaPipe >= 0.10.30 / 1.x),
+    automatically downloading & caching official `.task` model files when missing.
+  * Graceful fallback only if MediaPipe/models are completely unavailable offline.
+- Runs Pose and Hands in parallel across threads (releases GIL in C++), always joining
+  both futures before reading results and before closing MediaPipe graphs.
+- Uses adaptive idle hand-detection scheduling so empty frames don't burn palm-detector CPU.
+- Consumes from the bounded drop-oldest frame queue via `pop_latest()` for zero stale lag.
 - Decouples SQLite persistence and WebSocket state_snapshot broadcasts into a dedicated
-  background sync thread so database commits never stall vision FPS.
+  background sync thread with observation coalescing (`vision_sync_dropped`).
 - Rotates 180 degrees based on config (`camera_rotate_180`: "esp32" | "all" | "none")
   instead of unconditionally flipping laptop webcams upside down.
-- Supports both legacy MediaPipe `mp.solutions` and modern MediaPipe `mp.tasks` APIs
-  with a graceful non-crashing fallback when model assets are unavailable.
 """
 
 from __future__ import annotations
@@ -20,10 +25,12 @@ from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
+import math
 import os
 from pathlib import Path
 import threading
 import time
+import urllib.request
 
 import cv2
 import numpy as np
@@ -53,6 +60,29 @@ HAND_IDLE_FRAME_STRIDE = 2
 DB_PERSIST_INTERVAL_ACTIVE_SECONDS = 0.5
 DB_PERSIST_INTERVAL_NORMAL_SECONDS = 1.0
 
+POSE_TASK_MODEL_FILENAME = "pose_landmarker_lite.task"
+HAND_TASK_MODEL_FILENAME = "hand_landmarker.task"
+POSE_TASK_MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/"
+    "pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task"
+)
+HAND_TASK_MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/"
+    "hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task"
+)
+MIN_VALID_MODEL_BYTES = 100 * 1024
+MODEL_DOWNLOAD_TIMEOUT_SECONDS = 25.0
+
+
+@dataclass(slots=True)
+class _AdaptedLandmark:
+    """Normalized landmark with guaranteed finite floats for x/y/z/visibility."""
+
+    x: float
+    y: float
+    z: float
+    visibility: float
+
 
 @dataclass
 class _VisionObservation:
@@ -75,10 +105,100 @@ def _should_rotate_180(device_id: str, policy: str) -> bool:
     return (device_id or "").lower().startswith("esp32")
 
 
+def _adapt_landmarks(raw_landmarks) -> list[_AdaptedLandmark] | None:
+    """Adapt MediaPipe Tasks/Solutions landmarks into uniform finite-float objects."""
+    if not raw_landmarks:
+        return None
+    adapted: list[_AdaptedLandmark] = []
+    for lm in raw_landmarks:
+        x = getattr(lm, "x", None)
+        y = getattr(lm, "y", None)
+        z = getattr(lm, "z", 0.0)
+        vis = getattr(lm, "visibility", None)
+        if vis is None:
+            vis = getattr(lm, "presence", None)
+        if vis is None:
+            vis = 1.0
+        if x is None or y is None or not (math.isfinite(x) and math.isfinite(y)):
+            adapted.append(_AdaptedLandmark(0.0, 0.0, 0.0, 0.0))
+        else:
+            z_val = float(z) if (z is not None and math.isfinite(z)) else 0.0
+            vis_val = float(vis) if math.isfinite(vis) else 0.0
+            adapted.append(_AdaptedLandmark(float(x), float(y), z_val, vis_val))
+    return adapted
+
+
+def _resolve_cache_dir(cache_dir_setting: str) -> Path:
+    backend_root = Path(__file__).resolve().parents[3]
+    p = Path(cache_dir_setting or ".cache/mediapipe")
+    return p if p.is_absolute() else (backend_root / p)
+
+
+def _download_model_if_needed(target_path: Path, url: str) -> str | None:
+    """Atomically download an official MediaPipe .task model into the cache directory."""
+    if target_path.is_file() and target_path.stat().st_size >= MIN_VALID_MODEL_BYTES:
+        return str(target_path)
+
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_suffix(f".task.tmp.{os.getpid()}.{threading.get_ident()}")
+    try:
+        logger.info("Downloading MediaPipe model %s -> %s", target_path.name, target_path)
+        req = urllib.request.Request(url, headers={"User-Agent": "LUMOS-Vision/1.0"})
+        with urllib.request.urlopen(req, timeout=MODEL_DOWNLOAD_TIMEOUT_SECONDS) as resp:
+            with open(tmp_path, "wb") as out_f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+        size = tmp_path.stat().st_size
+        if size < MIN_VALID_MODEL_BYTES:
+            raise ValueError(f"Downloaded file too small ({size} bytes)")
+        os.replace(tmp_path, target_path)
+        logger.info("Cached MediaPipe model %s (%.2f MB)", target_path.name, size / (1024 * 1024))
+        return str(target_path)
+    except Exception as exc:
+        logger.warning("Could not download MediaPipe model %s (%s)", target_path.name, exc)
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        return None
+
+
+def _ensure_task_model_path(
+    env_var: str,
+    filename: str,
+    download_url: str,
+    cache_dir: Path,
+    auto_download: bool,
+) -> str | None:
+    backend_root = Path(__file__).resolve().parents[3]
+    candidates = [
+        os.getenv(env_var, "").strip(),
+        str(backend_root / "models" / filename),
+        str(backend_root / filename),
+        str(cache_dir / filename),
+    ]
+    for path_str in candidates:
+        if not path_str:
+            continue
+        p = Path(path_str)
+        if p.is_file() and p.stat().st_size >= MIN_VALID_MODEL_BYTES:
+            return str(p)
+
+    if auto_download:
+        return _download_model_if_needed(cache_dir / filename, download_url)
+    return None
+
+
 class _LegacySolutionsBackend:
     """MediaPipe <= 0.10.21 solutions.pose + solutions.hands backend."""
 
     name = "mediapipe.solutions"
+    pose_loaded = True
+    hand_loaded = True
 
     def __init__(self) -> None:
         self._pose = mp.solutions.pose.Pose(
@@ -96,14 +216,25 @@ class _LegacySolutionsBackend:
             min_tracking_confidence=0.45,
         )
 
+    @property
+    def detectors_active(self) -> bool:
+        return True
+
     def detect_pose(self, rgb: np.ndarray, _ts_ms: int):
         res = self._pose.process(rgb)
-        return res.pose_landmarks.landmark if res and res.pose_landmarks else None
+        if res and res.pose_landmarks:
+            return _adapt_landmarks(res.pose_landmarks.landmark)
+        return None
 
     def detect_hands(self, rgb: np.ndarray, _ts_ms: int) -> list:
         res = self._hands.process(rgb)
         if res and res.multi_hand_landmarks:
-            return [h.landmark for h in res.multi_hand_landmarks]
+            out = []
+            for h in res.multi_hand_landmarks:
+                adapted = _adapt_landmarks(h.landmark)
+                if adapted:
+                    out.append(adapted)
+            return out
         return []
 
     def close(self) -> None:
@@ -150,22 +281,39 @@ class _TasksLandmarkerBackend:
             )
             self._hands = vision.HandLandmarker.create_from_options(hand_opts)
 
+    @property
+    def pose_loaded(self) -> bool:
+        return self._pose is not None
+
+    @property
+    def hand_loaded(self) -> bool:
+        return self._hands is not None
+
+    @property
+    def detectors_active(self) -> bool:
+        return self._pose is not None and self._hands is not None
+
     def detect_pose(self, rgb: np.ndarray, ts_ms: int):
         if self._pose is None:
             return None
-        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb))
         res = self._pose.detect_for_video(mp_img, ts_ms)
         if res and res.pose_landmarks:
-            return res.pose_landmarks[0]
+            return _adapt_landmarks(res.pose_landmarks[0])
         return None
 
     def detect_hands(self, rgb: np.ndarray, ts_ms: int) -> list:
         if self._hands is None:
             return []
-        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb))
         res = self._hands.detect_for_video(mp_img, ts_ms)
         if res and res.hand_landmarks:
-            return list(res.hand_landmarks)
+            out = []
+            for h in res.hand_landmarks:
+                adapted = _adapt_landmarks(h)
+                if adapted:
+                    out.append(adapted)
+            return out
         return []
 
     def close(self) -> None:
@@ -185,6 +333,9 @@ class _FallbackVisionBackend:
     """Graceful non-crashing fallback when MediaPipe solutions/models are unavailable."""
 
     name = "fallback.noop"
+    pose_loaded = False
+    hand_loaded = False
+    detectors_active = False
 
     def detect_pose(self, _rgb: np.ndarray, _ts_ms: int):
         return None
@@ -197,27 +348,39 @@ class _FallbackVisionBackend:
 
 
 def _create_vision_backend():
-    """Select the fastest compatible MediaPipe backend without crashing on API changes."""
-    if mp is not None and hasattr(mp, "solutions") and hasattr(mp.solutions, "pose") and hasattr(mp.solutions, "hands"):
+    """Select the fastest compatible real MediaPipe backend, auto-caching .task models if needed."""
+    if (
+        mp is not None
+        and hasattr(mp, "solutions")
+        and hasattr(mp.solutions, "pose")
+        and hasattr(mp.solutions, "hands")
+    ):
         try:
             return _LegacySolutionsBackend()
         except Exception as exc:
             logger.warning("Failed to initialize MediaPipe solutions backend: %s", exc)
 
     if mp is not None and hasattr(mp, "tasks") and hasattr(mp.tasks, "vision"):
-        backend_root = Path(__file__).resolve().parents[3]
-        pose_candidates = [
-            os.getenv("LUMOS_POSE_TASK_MODEL", ""),
-            str(backend_root / "models" / "pose_landmarker_lite.task"),
-            str(backend_root / "pose_landmarker_lite.task"),
-        ]
-        hand_candidates = [
-            os.getenv("LUMOS_HAND_TASK_MODEL", ""),
-            str(backend_root / "models" / "hand_landmarker.task"),
-            str(backend_root / "hand_landmarker.task"),
-        ]
-        pose_path = next((p for p in pose_candidates if p and os.path.isfile(p)), None)
-        hand_path = next((p for p in hand_candidates if p and os.path.isfile(p)), None)
+        settings = get_settings()
+        cache_dir = _resolve_cache_dir(
+            getattr(settings, "vision_model_cache_dir", ".cache/mediapipe")
+        )
+        auto_download = bool(getattr(settings, "vision_auto_download_models", True))
+
+        pose_path = _ensure_task_model_path(
+            env_var="LUMOS_POSE_TASK_MODEL",
+            filename=POSE_TASK_MODEL_FILENAME,
+            download_url=POSE_TASK_MODEL_URL,
+            cache_dir=cache_dir,
+            auto_download=auto_download,
+        )
+        hand_path = _ensure_task_model_path(
+            env_var="LUMOS_HAND_TASK_MODEL",
+            filename=HAND_TASK_MODEL_FILENAME,
+            download_url=HAND_TASK_MODEL_URL,
+            cache_dir=cache_dir,
+            auto_download=auto_download,
+        )
         if pose_path or hand_path:
             try:
                 return _TasksLandmarkerBackend(pose_path, hand_path)
@@ -225,9 +388,9 @@ def _create_vision_backend():
                 logger.warning("Failed to initialize MediaPipe tasks backend: %s", exc)
 
     logger.warning(
-        "MediaPipe solutions API unavailable (installed=%s) and no .task models found; "
-        "running fallback backend. Install mediapipe==0.10.21 or provide "
-        "backend/models/pose_landmarker_lite.task & hand_landmarker.task for landmark inference.",
+        "MediaPipe Pose/Hand models unavailable (installed=%s); running fallback backend. "
+        "Ensure network access for auto-download or place pose_landmarker_lite.task & "
+        "hand_landmarker.task in backend/.cache/mediapipe/.",
         getattr(mp, "__version__", "missing") if mp is not None else "missing",
     )
     return _FallbackVisionBackend()
@@ -248,12 +411,17 @@ class VisionPipeline:
         self._sync_event = threading.Event()
         self._pending_obs: _VisionObservation | None = None
         self._pending_gestures: deque[str] = deque(maxlen=16)
+        self._sync_dropped: int = 0
         self._last_db_ms: float = 0.0
         self._last_ws_ms: float = 0.0
 
     def start(self, loop: asyncio.AbstractEventLoop, inference_device: str = "cpu") -> None:
         if self._thread is not None and self._thread.is_alive():
             return
+        settings = get_settings()
+        camera_ingestion.configure_queue_capacity(
+            getattr(settings, "camera_frame_queue_size", 4)
+        )
         self._loop = loop
         self._inference_device = inference_device
         self._stop_event.clear()
@@ -265,8 +433,9 @@ class VisionPipeline:
         self._thread = threading.Thread(target=self._run_loop, name="lumos-vision", daemon=True)
         self._thread.start()
         logger.info(
-            "VisionPipeline background worker started (device=%s)",
+            "VisionPipeline background worker started (device=%s, queue_cap=%d)",
             self._inference_device,
+            camera_ingestion.queue_capacity,
         )
 
     def stop(self) -> None:
@@ -293,10 +462,16 @@ class VisionPipeline:
             pass
 
     def _enqueue_sync(self, obs: _VisionObservation, gesture_name: str | None) -> None:
+        dropped_now = None
         with self._sync_lock:
+            if self._pending_obs is not None:
+                self._sync_dropped += 1
+                dropped_now = self._sync_dropped
             self._pending_obs = obs
             if gesture_name is not None:
                 self._pending_gestures.append(gesture_name)
+        if dropped_now is not None:
+            camera_ingestion.update_vision_status({"vision_sync_dropped": dropped_now})
         self._sync_event.set()
 
     def _sync_loop(self) -> None:
@@ -420,6 +595,7 @@ class VisionPipeline:
             yaw_max_deg=settings.attention_yaw_max_deg,
             pitch_max_deg=settings.attention_pitch_max_deg,
             hysteresis_frames=settings.attention_hysteresis_frames,
+            gap_tolerance_seconds=getattr(settings, "attention_gap_tolerance_seconds", 1.0),
         )
         gesture_det = GestureDetector(
             palm_arm_seconds=settings.gesture_palm_arm_seconds,
@@ -430,10 +606,29 @@ class VisionPipeline:
         )
 
         backend = _create_vision_backend()
-        logger.info("VisionPipeline inference backend: %s", backend.name)
+        pose_loaded = bool(getattr(backend, "pose_loaded", False))
+        hand_loaded = bool(getattr(backend, "hand_loaded", False))
+        detectors_active = bool(getattr(backend, "detectors_active", pose_loaded and hand_loaded))
+        camera_ingestion.update_vision_status(
+            {
+                "vision_backend": getattr(backend, "name", "unknown"),
+                "detectors_active": detectors_active,
+                "pose_model_loaded": pose_loaded,
+                "hand_model_loaded": hand_loaded,
+                "vision_sync_dropped": self._sync_dropped,
+            }
+        )
+        logger.info(
+            "VisionPipeline inference backend: %s (pose=%s hands=%s active=%s)",
+            backend.name,
+            pose_loaded,
+            hand_loaded,
+            detectors_active,
+        )
         rotate_policy = getattr(settings, "camera_rotate_180", "esp32")
 
         frame_counter = 0
+        had_live_frames = False
         last_hand_seen_mono = -1e9
         last_hand_run_mono = -1e9
         last_ts_ms = 0
@@ -451,10 +646,18 @@ class VisionPipeline:
         pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="lumos-mp")
         try:
             while not self._stop_event.is_set():
-                packet = camera_ingestion.pop_next(timeout=0.25)
+                packet = camera_ingestion.pop_latest(timeout=0.25)
                 if packet is None:
+                    if had_live_frames and not camera_ingestion.is_connected():
+                        # Camera disconnected: cleanly reset detectors so stale presence/posture don't freeze
+                        had_live_frames = False
+                        presence_det.reset()
+                        posture_det.reset(reason="camera_inactive")
+                        attention_det.reset_off()
+                        gesture_det.reset()
                     continue
 
+                had_live_frames = True
                 now_mono = time.monotonic()
                 try:
                     t_frame_start = time.perf_counter()
@@ -520,7 +723,7 @@ class VisionPipeline:
                     pos = posture_det.evaluate_landmarks(landmarks, now_mono=now_mono)
 
                     if session_engine.is_attention_enabled():
-                        att = attention_det.evaluate_landmarks(landmarks)
+                        att = attention_det.evaluate_landmarks(landmarks, now_mono=now_mono)
                     else:
                         att = attention_det.reset_off()
 
@@ -572,11 +775,17 @@ class VisionPipeline:
             pool.shutdown(wait=True, cancel_futures=True)
             backend.close()
 
+    def _record_gesture(self, gesture_name: str, status: str) -> None:
+        if hasattr(session_engine, "record_gesture"):
+            session_engine.record_gesture(gesture_name, status)
+        else:
+            session_engine.latest_gesture = gesture_name
+            session_engine.latest_gesture_status = status
+
     def _handle_gesture(self, db, gesture_name: str) -> None:
         if gesture_name.startswith("swipe_"):
             direction = gesture_name.replace("swipe_", "")
-            session_engine.latest_gesture = gesture_name
-            session_engine.latest_gesture_status = "accepted"
+            self._record_gesture(gesture_name, "accepted")
             self._emit_ws(
                 "gesture_navigation",
                 {"direction": direction, "gesture": gesture_name},
@@ -584,8 +793,7 @@ class VisionPipeline:
             )
             logger.info("Gesture navigation emitted: %s", gesture_name)
         elif gesture_name == "heart":
-            session_engine.latest_gesture = "heart"
-            session_engine.latest_gesture_status = "heart_detected"
+            self._record_gesture("heart", "heart_detected")
             self._emit_ws(
                 "gesture_feedback",
                 {
@@ -600,8 +808,7 @@ class VisionPipeline:
             )
             logger.info("Two-hand heart gesture detected")
         elif gesture_name == "hand_phone":
-            session_engine.latest_gesture = "hand_phone"
-            session_engine.latest_gesture_status = "hand_phone_detected"
+            self._record_gesture("hand_phone", "hand_phone_detected")
             self._emit_ws(
                 "gesture_feedback",
                 {
@@ -616,8 +823,7 @@ class VisionPipeline:
             )
             logger.info("Hand phone (shaka) gesture detected")
         elif gesture_name == "nice_sign":
-            session_engine.latest_gesture = "nice_sign"
-            session_engine.latest_gesture_status = "nice_sign_detected"
+            self._record_gesture("nice_sign", "nice_sign_detected")
             self._emit_ws(
                 "gesture_feedback",
                 {

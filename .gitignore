@@ -20,6 +20,8 @@ build/
 *.sqlite
 *.sqlite3
 logs/
+.cache/
+*.task
 
 # Flutter (preserve app/ specific ignores)
 .dart_tool/
