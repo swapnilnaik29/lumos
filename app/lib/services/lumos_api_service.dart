@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -37,6 +38,8 @@ class LumosApiService extends ChangeNotifier {
     final saved = prefs.getString(_prefKeyUrl);
     if (saved != null && saved.isNotEmpty) {
       _baseUrl = _normalizeUrl(saved);
+    } else {
+      _baseUrl = await AppConfig.detectDeviceWifiBackendUrl();
     }
     var ok = await fetchSnapshot();
     if (!ok && _baseUrl.startsWith('https://')) {
@@ -46,9 +49,61 @@ class LumosApiService extends ChangeNotifier {
         await prefs.setString(_prefKeyUrl, _baseUrl);
       }
     }
+    if (!ok) {
+      final wifiUrl = await AppConfig.detectDeviceWifiBackendUrl();
+      if (wifiUrl != _baseUrl) {
+        _baseUrl = wifiUrl;
+        ok = await fetchSnapshot();
+      }
+      if (!ok && !kIsWeb) {
+        final discovered = await _discoverBackendOnWifiSubnet();
+        if (discovered != null) {
+          _baseUrl = discovered;
+          ok = await fetchSnapshot();
+          if (ok) {
+            await prefs.setString(_prefKeyUrl, _baseUrl);
+          }
+        }
+      }
+    }
     await _connectWebSocket();
     syncWeatherFromPhone();
     _scheduleNextWeatherSync();
+  }
+
+  Future<String?> _discoverBackendOnWifiSubnet() async {
+    final wifiIp = await AppConfig.detectDeviceWifiIp();
+    if (wifiIp == null) return null;
+    final parts = wifiIp.split('.');
+    if (parts.length != 4) return null;
+    final prefix = '${parts[0]}.${parts[1]}.${parts[2]}';
+
+    // Probe port 8000 across the Wi-Fi /24 subnet in fast batches
+    for (var start = 1; start <= 254; start += 32) {
+      final end = (start + 31).clamp(1, 254);
+      final futures = <Future<String?>>[];
+      for (var host = start; host <= end; host++) {
+        final candidate = '$prefix.$host';
+        futures.add(() async {
+          try {
+            final sock = await Socket.connect(
+              candidate,
+              8000,
+              timeout: const Duration(milliseconds: 280),
+            );
+            sock.destroy();
+            return 'http://$candidate:8000';
+          } catch (_) {
+            return null;
+          }
+        }());
+      }
+      final results = await Future.wait(futures);
+      for (final hit in results) {
+        if (hit != null) return hit;
+      }
+    }
+    return null;
   }
 
   void _scheduleNextWeatherSync() {

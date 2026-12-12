@@ -11,9 +11,15 @@ if %errorlevel% neq 0 (
 netsh advfirewall firewall delete rule name="LUMOS Backend (TCP 8000)" >nul 2>&1
 netsh advfirewall firewall add rule name="LUMOS Backend (TCP 8000)" dir=in action=allow protocol=TCP localport=8000 profile=any
 
+netsh advfirewall firewall delete rule name="LUMOS Camera Stream (TCP 8002)" >nul 2>&1
+netsh advfirewall firewall add rule name="LUMOS Camera Stream (TCP 8002)" dir=in action=allow protocol=TCP localport=8002 profile=any
+
+netsh advfirewall firewall delete rule name="LUMOS Camera UDP (UDP 8001)" >nul 2>&1
+netsh advfirewall firewall add rule name="LUMOS Camera UDP (UDP 8001)" dir=in action=allow protocol=UDP localport=8001 profile=any
+
 netsh advfirewall firewall delete rule name="LUMOS Admin (TCP 8080)" >nul 2>&1
 netsh advfirewall firewall add rule name="LUMOS Admin (TCP 8080)" dir=in action=allow protocol=TCP localport=8080 profile=any
 
 echo.
-echo Done! Ports 8000 and 8080 are now open for LAN access.
+echo Done! Ports TCP 8000, TCP 8002, UDP 8001, and TCP 8080 are now open for LAN access.
 pause

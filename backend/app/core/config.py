@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     env: str = "development"
     host: str = "0.0.0.0"
     port: int = 8000
+    camera_stream_port: int = 8002
     log_level: str = "INFO"
 
     database_url: str = "sqlite:///./lumos.db"

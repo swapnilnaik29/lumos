@@ -32,6 +32,7 @@ from app.database.repositories.repositories import (
 )
 from app.database.session import SessionLocal, init_db
 from app.mcp.server import get_mcp_app, mcp_server
+from app.services.camera.stream_server import camera_stream_server
 from app.services.vision.pipeline import vision_pipeline
 from app.voice.stt_service import stt_service
 from app.voice.tts_service import tts_service
@@ -68,10 +69,12 @@ async def lifespan(app: FastAPI):
     )
     loop = asyncio.get_running_loop()
     vision_pipeline.start(loop, inference_device=selected_device)
+    await camera_stream_server.start(host=settings.host, port=settings.camera_stream_port)
     async with mcp_server.session_manager.run():
         try:
             yield
         finally:
+            await camera_stream_server.stop()
             vision_pipeline.stop()
             await stt_service.close()
             await tts_service.close()

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import time
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import Response, StreamingResponse
 
@@ -25,20 +26,28 @@ async def ingest_camera_frame(
     timestamp: float = Form(0.0),
     frame: UploadFile | None = File(None),
 ) -> CameraFrameAck:
-    """Accept multipart JPEG frame (or raw image/jpeg body) from any camera source."""
+    """Accept multipart JPEG frame (or raw image/jpeg body) and return immediately."""
+    t0 = time.perf_counter()
     if frame is not None:
         jpeg_bytes = await frame.read()
     else:
         jpeg_bytes = await request.body()
+        device_id = request.headers.get("x-device-id", device_id)
+        try:
+            sequence = int(request.headers.get("x-sequence", sequence))
+        except ValueError:
+            pass
 
     if not jpeg_bytes:
         raise HTTPException(status_code=400, detail="Empty frame payload")
 
+    receive_ms = (time.perf_counter() - t0) * 1000.0
     accepted, dropped_prev = camera_ingestion.ingest_jpeg(
         jpeg_bytes=jpeg_bytes,
         device_id=device_id,
         sequence=sequence,
         client_timestamp=timestamp,
+        receive_ms=receive_ms,
     )
     if not accepted:
         raise HTTPException(status_code=400, detail="Invalid JPEG image")

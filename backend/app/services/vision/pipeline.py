@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 
 import cv2
 import mediapipe as mp
+import numpy as np
 
 from app.core.config import get_settings
 from app.database.session import SessionLocal
@@ -51,6 +52,7 @@ class VisionPipeline:
 
     def stop(self) -> None:
         self._stop_event.set()
+        camera_ingestion.notify_shutdown()
         if self._thread is not None:
             self._thread.join(timeout=3.0)
             self._thread = None
@@ -116,67 +118,124 @@ class VisionPipeline:
                 if packet is None:
                     if (now_mono - last_timer_tick) >= 1.0:
                         last_timer_tick = now_mono
-                        with SessionLocal() as db:
-                            changed = session_engine.tick(db)
-                            if changed or session_engine.get_mode() != "normal":
-                                snap = build_display_state_snapshot(db)
-                                self._emit_ws("state_snapshot", snap, channels=["display", "app"])
+                        try:
+                            with SessionLocal() as db:
+                                changed = session_engine.tick(db)
+                                if changed or session_engine.get_mode() != "normal":
+                                    snap = build_display_state_snapshot(db)
+                                    self._emit_ws("state_snapshot", snap, channels=["display", "app"])
+                        except Exception as exc:
+                            logger.warning("Session tick error (recovered): %s", exc)
                     continue
 
-                t0 = time.perf_counter()
-                rgb = cv2.cvtColor(packet.frame_bgr, cv2.COLOR_BGR2RGB)
-                rgb.flags.writeable = False
+                try:
+                    t_frame_start = time.perf_counter()
+                    frame_age_ms = max(0.0, (now_mono - packet.received_monotonic) * 1000.0)
 
-                pose_res = mp_pose.process(rgb)
-                hand_res = mp_hands.process(rgb)
+                    t_dec0 = time.perf_counter()
+                    arr = np.frombuffer(packet.jpeg_bytes, dtype=np.uint8)
+                    frame_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                    decode_ms = (time.perf_counter() - t_dec0) * 1000.0
 
-                landmarks = pose_res.pose_landmarks.landmark if pose_res.pose_landmarks else None
-                person_detected = landmarks is not None
+                    if frame_bgr is None:
+                        logger.warning("Corrupted JPEG skipped seq=%s device=%s", packet.sequence, packet.device_id)
+                        continue
 
-                pres = presence_det.update(person_detected, now_mono=now_mono)
-                pos = posture_det.evaluate_landmarks(landmarks, now_mono=now_mono)
+                    frame_bgr = cv2.rotate(frame_bgr, cv2.ROTATE_180)
 
-                if session_engine.is_attention_enabled():
-                    att = attention_det.evaluate_landmarks(landmarks)
-                else:
-                    att = attention_det.reset_off()
+                    t_res0 = time.perf_counter()
+                    h, w = frame_bgr.shape[:2]
+                    if w > 320:
+                        new_h = max(1, int(h * (320.0 / w)))
+                        frame_bgr = cv2.resize(frame_bgr, (320, new_h), interpolation=cv2.INTER_AREA)
+                    resize_ms = (time.perf_counter() - t_res0) * 1000.0
 
-                all_hands = (
-                    [h.landmark for h in hand_res.multi_hand_landmarks]
-                    if hand_res.multi_hand_landmarks
-                    else []
-                )
-                gesture = gesture_det.update_hands(all_hands, now_mono=now_mono)
+                    t_col0 = time.perf_counter()
+                    rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+                    rgb.flags.writeable = False
+                    color_ms = (time.perf_counter() - t_col0) * 1000.0
 
-                inference_ms = (time.perf_counter() - t0) * 1000.0
+                    t_pose0 = time.perf_counter()
+                    pose_res = mp_pose.process(rgb)
+                    pose_ms = (time.perf_counter() - t_pose0) * 1000.0
 
-                with SessionLocal() as db:
-                    flags = session_engine.process_vision_observation(
-                        db=db,
-                        present=pres.present,
-                        posture_state=pos.state,
-                        posture_reason=pos.reason,
-                        posture_quality=pos.quality,
-                        attention_state=att.state,
-                        attention_reason=att.reason,
+                    t_hand0 = time.perf_counter()
+                    hand_res = mp_hands.process(rgb)
+                    hands_ms = (time.perf_counter() - t_hand0) * 1000.0
+
+                    landmarks = pose_res.pose_landmarks.landmark if pose_res.pose_landmarks else None
+                    person_detected = landmarks is not None
+
+                    pres = presence_det.update(person_detected, now_mono=now_mono)
+                    pos = posture_det.evaluate_landmarks(landmarks, now_mono=now_mono)
+
+                    if session_engine.is_attention_enabled():
+                        att = attention_det.evaluate_landmarks(landmarks)
+                    else:
+                        att = attention_det.reset_off()
+
+                    all_hands = (
+                        [h.landmark for h in hand_res.multi_hand_landmarks]
+                        if hand_res.multi_hand_landmarks
+                        else []
+                    )
+                    gesture = gesture_det.update_hands(all_hands, now_mono=now_mono)
+
+                    inference_ms = resize_ms + color_ms + pose_ms + hands_ms
+
+                    t_db0 = time.perf_counter()
+                    ws_ms = 0.0
+                    with SessionLocal() as db:
+                        flags = session_engine.process_vision_observation(
+                            db=db,
+                            present=pres.present,
+                            posture_state=pos.state,
+                            posture_reason=pos.reason,
+                            posture_quality=pos.quality,
+                            attention_state=att.state,
+                            attention_reason=att.reason,
+                            inference_ms=inference_ms,
+                        )
+
+                        if gesture is not None:
+                            self._handle_gesture(db, gesture.name)
+
+                        db_ms = (time.perf_counter() - t_db0) * 1000.0
+
+                        if (
+                            flags["mode_changed"]
+                            or flags["focus_changed"]
+                            or (now_mono - self._last_broadcast_mono) >= 0.5
+                        ):
+                            t_ws0 = time.perf_counter()
+                            self._last_broadcast_mono = now_mono
+                            last_timer_tick = now_mono
+                            snap = build_display_state_snapshot(db)
+                            self._emit_ws("state_snapshot", snap, channels=["display", "app"])
+                            ws_ms = (time.perf_counter() - t_ws0) * 1000.0
+
+                    total_ms = frame_age_ms + ((time.perf_counter() - t_frame_start) * 1000.0)
+                    camera_ingestion.record_processing_metrics(
+                        frame_age_ms=frame_age_ms,
+                        decode_ms=decode_ms,
+                        resize_ms=resize_ms,
+                        color_ms=color_ms,
+                        pose_ms=pose_ms,
+                        hands_ms=hands_ms,
+                        db_ms=db_ms,
+                        ws_ms=ws_ms,
                         inference_ms=inference_ms,
+                        total_ms=total_ms,
                     )
 
-                    if gesture is not None:
-                        self._handle_gesture(db, gesture.name)
+                    del rgb, frame_bgr, arr
+                except Exception as frame_exc:
+                    logger.warning(
+                        "Vision frame processing error seq=%s (worker recovered): %s",
+                        packet.sequence,
+                        frame_exc,
+                    )
 
-                    if (
-                        flags["mode_changed"]
-                        or flags["focus_changed"]
-                        or (now_mono - self._last_broadcast_mono) >= 0.5
-                    ):
-                        self._last_broadcast_mono = now_mono
-                        last_timer_tick = now_mono
-                        snap = build_display_state_snapshot(db)
-                        self._emit_ws("state_snapshot", snap, channels=["display", "app"])
-
-        except Exception as exc:
-            logger.exception("VisionPipeline crashed: %s", exc)
         finally:
             mp_pose.close()
             mp_hands.close()

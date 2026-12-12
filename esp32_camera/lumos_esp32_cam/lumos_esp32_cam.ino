@@ -1,12 +1,15 @@
 /*
- * LUMOS ESP32-CAM (OV2640) Frame Streamer
+ * LUMOS ESP32-CAM (OV2640) Simple High-Speed TCP Streamer
  *
- * Captures JPEG frames from the OV2640 sensor and posts them to the
- * LUMOS FastAPI backend at:
- *   POST http://<BACKEND_HOST>:<BACKEND_PORT>/api/v1/camera/frame
+ * Streams raw JPEG frames directly to dedicated backend port 8002
+ * (keeps port 8000 free for Flutter, Raspberry Pi, Voice & MCP):
+ *   TCP <BACKEND_IP>:8002
  *
- * Uses the exact same hardware-independent multipart/form-data contract
- * as laptop_camera/camera_publisher.py (no backend changes required).
+ * Frame format:
+ *   [4-byte big-endian length] + [raw JPEG bytes]
+ *
+ * Zero HTTP overhead, zero response waiting, zero camera-side queue,
+ * maximum achievable FPS.
  *
  * Board: AI Thinker ESP32-CAM (ESP32 Arduino Core)
  */
@@ -15,18 +18,13 @@
 #include <WiFi.h>
 
 // ============================================================================
-// USER CONFIGURATION — UPDATE THESE BEFORE FLASHING
+// USER CONFIGURATION — UPDATE WIFI CREDENTIALS BEFORE FLASHING
 // ============================================================================
 const char* WIFI_SSID     = "YOUR_WIFI_SSID";
 const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
 
-// LUMOS Backend IP & Port (http://10.183.224.94:8000)
-const char* BACKEND_HOST  = "10.183.224.94";
-const uint16_t BACKEND_PORT = 8000;
-const char* DEVICE_ID     = "esp32-cam-01";
-
-// Target ~10 FPS (100 ms interval)
-const unsigned long FRAME_INTERVAL_MS = 100;
+const IPAddress BACKEND_IP(10, 183, 224, 94);
+const uint16_t CAMERA_PORT = 8002;
 
 // ============================================================================
 // AI-THINKER ESP32-CAM (OV2640) PINOUT
@@ -51,9 +49,11 @@ const unsigned long FRAME_INTERVAL_MS = 100;
 
 #define FLASH_LED_PIN      4
 
-static uint32_t frameSequence = 0;
-static unsigned long lastFrameMs = 0;
-static WiFiClient wifiClient;
+static WiFiClient streamClient;
+static unsigned long lastStatsMs = 0;
+static uint32_t sentFrames = 0;
+static uint32_t failCount = 0;
+static uint64_t sentBytes = 0;
 
 bool initCamera() {
   camera_config_t config;
@@ -79,14 +79,12 @@ bool initCamera() {
   config.pixel_format = PIXFORMAT_JPEG;
   config.grab_mode = CAMERA_GRAB_LATEST;
 
+  config.frame_size = FRAMESIZE_QVGA; // 320x240
+  config.jpeg_quality = 16;
   if (psramFound()) {
-    config.frame_size = FRAMESIZE_VGA;  // 640x480
-    config.jpeg_quality = 14;
     config.fb_count = 2;
     config.fb_location = CAMERA_FB_IN_PSRAM;
   } else {
-    config.frame_size = FRAMESIZE_QVGA; // 320x240
-    config.jpeg_quality = 16;
     config.fb_count = 1;
     config.fb_location = CAMERA_FB_IN_DRAM;
   }
@@ -97,17 +95,12 @@ bool initCamera() {
     return false;
   }
 
-  sensor_t* s = esp_camera_sensor_get();
-  if (s != nullptr) {
-    // Adjust orientation if camera is mounted upside-down:
-    // s->set_vflip(s, 1);
-    // s->set_hmirror(s, 1);
-  }
-  Serial.println("[CAM] OV2640 initialized");
+  Serial.printf("[CAM] OV2640 ready (320x240 QVGA, PSRAM=%s)\n",
+                psramFound() ? "yes" : "no");
   return true;
 }
 
-void ensureWiFiConnected() {
+void ensureWiFi() {
   if (WiFi.status() == WL_CONNECTED) return;
   Serial.printf("[WIFI] Connecting to %s", WIFI_SSID);
   WiFi.mode(WIFI_STA);
@@ -116,121 +109,96 @@ void ensureWiFiConnected() {
 
   unsigned long start = millis();
   while (WiFi.status() != WL_CONNECTED && (millis() - start) < 15000) {
-    delay(300);
+    delay(250);
     Serial.print(".");
   }
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.printf("\n[WIFI] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
+    Serial.printf("\n[WIFI] Connected! IP: %s | RSSI: %d dBm\n",
+                  WiFi.localIP().toString().c_str(), WiFi.RSSI());
   } else {
-    Serial.println("\n[WIFI] Connection timeout, will retry...");
+    Serial.println("\n[WIFI] Timeout, retrying...");
   }
 }
 
-bool sendFrameMultipart(const uint8_t* jpegBuf, size_t jpegLen, uint32_t seq) {
-  if (WiFi.status() != WL_CONNECTED) return false;
-
-  const char* boundary = "----LumosEsp32Boundary7MA4YWxkTrZu0gW";
-  String head = "";
-  head += "--" + String(boundary) + "\r\n";
-  head += "Content-Disposition: form-data; name=\"device_id\"\r\n\r\n" + String(DEVICE_ID) + "\r\n";
-  head += "--" + String(boundary) + "\r\n";
-  head += "Content-Disposition: form-data; name=\"sequence\"\r\n\r\n" + String(seq) + "\r\n";
-  head += "--" + String(boundary) + "\r\n";
-  head += "Content-Disposition: form-data; name=\"timestamp\"\r\n\r\n" + String(millis() / 1000.0, 3) + "\r\n";
-  head += "--" + String(boundary) + "\r\n";
-  head += "Content-Disposition: form-data; name=\"frame\"; filename=\"frame.jpg\"\r\n";
-  head += "Content-Type: image/jpeg\r\n\r\n";
-
-  String tail = "\r\n--" + String(boundary) + "--\r\n";
-  size_t totalLen = head.length() + jpegLen + tail.length();
-
-  if (!wifiClient.connect(BACKEND_HOST, BACKEND_PORT, 3000)) {
-    Serial.println("[HTTP] Backend connection failed");
+bool ensureStreamConnected() {
+  if (streamClient.connected()) return true;
+  streamClient.stop();
+  if (!streamClient.connect(BACKEND_IP, CAMERA_PORT, 1500)) {
+    Serial.printf("[STREAM] Connect failed to %s:%u (check backend & firewall)\n",
+                  BACKEND_IP.toString().c_str(), CAMERA_PORT);
     return false;
   }
-
-  wifiClient.printf("POST /api/v1/camera/frame HTTP/1.1\r\n");
-  wifiClient.printf("Host: %s:%u\r\n", BACKEND_HOST, BACKEND_PORT);
-  wifiClient.printf("Content-Type: multipart/form-data; boundary=%s\r\n", boundary);
-  wifiClient.printf("Content-Length: %u\r\n", (unsigned int)totalLen);
-  wifiClient.printf("Connection: close\r\n\r\n");
-
-  wifiClient.print(head);
-
-  // Stream JPEG buffer in chunks to avoid large contiguous allocations
-  const size_t chunkSize = 2048;
-  size_t offset = 0;
-  while (offset < jpegLen) {
-    size_t toWrite = (jpegLen - offset) > chunkSize ? chunkSize : (jpegLen - offset);
-    size_t written = wifiClient.write(jpegBuf + offset, toWrite);
-    if (written == 0) {
-      wifiClient.stop();
-      return false;
-    }
-    offset += written;
-  }
-
-  wifiClient.print(tail);
-
-  // Read HTTP status line
-  unsigned long waitStart = millis();
-  while (wifiClient.connected() && !wifiClient.available() && (millis() - waitStart) < 2000) {
-    delay(2);
-  }
-  String statusLine = wifiClient.readStringUntil('\n');
-  wifiClient.stop();
-
-  bool ok = statusLine.indexOf("200") > 0;
-  if (!ok) {
-    Serial.printf("[HTTP] Unexpected response: %s\n", statusLine.c_str());
-  }
-  return ok;
+  streamClient.setNoDelay(true);
+  Serial.printf("[STREAM] Connected to %s:%u\n",
+                BACKEND_IP.toString().c_str(), CAMERA_PORT);
+  return true;
 }
 
 void setup() {
   Serial.begin(115200);
-  Serial.println("\n[LUMOS] ESP32-CAM OV2640 starting...");
+  Serial.println("\n[LUMOS] ESP32-CAM Port 8002 Streamer starting...");
 
   pinMode(FLASH_LED_PIN, OUTPUT);
   digitalWrite(FLASH_LED_PIN, LOW);
 
   if (!initCamera()) {
-    Serial.println("[LUMOS] Restarting in 5s due to camera init failure...");
-    delay(5000);
+    delay(3000);
     ESP.restart();
   }
 
-  ensureWiFiConnected();
+  ensureWiFi();
+  lastStatsMs = millis();
 }
 
 void loop() {
-  ensureWiFiConnected();
+  ensureWiFi();
   if (WiFi.status() != WL_CONNECTED) {
-    delay(1000);
+    delay(250);
     return;
   }
 
-  unsigned long now = millis();
-  if ((now - lastFrameMs) < FRAME_INTERVAL_MS) {
-    delay(5);
+  if (!ensureStreamConnected()) {
+    failCount++;
+    delay(500);
     return;
   }
-  lastFrameMs = now;
 
   camera_fb_t* fb = esp_camera_fb_get();
   if (!fb) {
-    Serial.println("[CAM] Frame capture failed");
-    delay(50);
     return;
   }
 
-  frameSequence++;
-  size_t fbLen = fb->len;
-  bool ok = sendFrameMultipart(fb->buf, fbLen, frameSequence);
+  uint32_t len = (uint32_t)fb->len;
+  uint8_t hdr[4] = {
+    (uint8_t)((len >> 24) & 0xFF),
+    (uint8_t)((len >> 16) & 0xFF),
+    (uint8_t)((len >> 8) & 0xFF),
+    (uint8_t)(len & 0xFF)
+  };
+
+  bool ok = (streamClient.write(hdr, 4) == 4) &&
+            (streamClient.write(fb->buf, len) == len);
+
   esp_camera_fb_return(fb);
 
-  if (ok && (frameSequence % 50 == 0)) {
-    Serial.printf("[LUMOS] Streamed frame #%lu (%u bytes)\n",
-                  (unsigned long)frameSequence, (unsigned int)fbLen);
+  if (ok) {
+    sentFrames++;
+    sentBytes += len;
+  } else {
+    failCount++;
+    streamClient.stop();
+  }
+
+  unsigned long now = millis();
+  if ((now - lastStatsMs) >= 3000) {
+    float sec = (now - lastStatsMs) / 1000.0f;
+    float fps = sentFrames / sec;
+    float avgB = sentFrames ? (float)sentBytes / sentFrames : 0.0f;
+    Serial.printf("[ESP32-CAM] FPS: %.1f | AvgJPEG: %.0fB | Fail: %lu | RSSI: %d dBm\n",
+                  fps, avgB, (unsigned long)failCount, WiFi.RSSI());
+    lastStatsMs = now;
+    sentFrames = 0;
+    failCount = 0;
+    sentBytes = 0;
   }
 }
